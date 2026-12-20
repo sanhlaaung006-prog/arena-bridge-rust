@@ -14,11 +14,43 @@ the same tool dispatcher with the same scopes and safety rules.
 |---|---|
 | `initialize` | protocolVersion, serverInfo, and `instructions` = the full agent prompt (`GET /prompt`) |
 | `ping` | `{}` |
-| `tools/list` | every built-in tool + every loaded plugin, with input schemas (`?profile=core` or `?groups=a,b` on the URL — or `profile`/`groups` params — returns a slim selection for catalog-limited clients; `catalog_search` finds the rest) |
-| `tools/call` | runs the tool (scopes enforced); result as MCP text content |
+| `tools/list` | tools with input schemas — the selection depends on the profile/groups requested (see below); default is the full catalogue (96 built-ins in v3.2 plus plugins) |
+| `tools/call` | runs the tool (scopes enforced); result as MCP text content. Tools outside the advertised selection can still be called |
 | `prompts/list`, `resources/list`, `resources/templates/list` | empty lists (tools-only server) |
 | `logging/setLevel` | accepted |
 | `notifications/*` | accepted, HTTP 202 |
+
+## Catalogue profiles (`profile` / `groups`)
+
+Some MCP clients cap how many tools (or how many characters of tool text)
+the model may see, and truncate a long catalogue by position — the tail
+of the catalogue then never reaches the model even though calling it
+would work. To fit such clients, shape the catalogue instead of
+truncating it. Three equivalent ways to ask (URL wins over params):
+
+```bash
+POST /mcp?profile=core
+POST /mcp?groups=code,exec,connectors
+POST /mcp   {"jsonrpc":"2.0","id":1,"method":"tools/list",
+             "params":{"profile":"core","groups":"connectors"}}
+```
+
+(The same selection works on `GET /tools?profile=core&groups=…`.)
+
+- **`profile=core`** — a 38-tool everyday set that fits comfortably under
+  typical client caps: files, shell, background processes, diagnostics,
+  git/patch, todos, skills, `web_fetch`/`dns_lookup`, basic media,
+  `config_get`, `plugins_list`, and `catalog_search`.
+- **`groups=…`** — comma-separated group names. Built-in group sizes:
+  `files-diagnostics` (28), `exec` (6), `code` (5), `agent` (9),
+  `connectors` (11), `desktop-stubs` (37 — the `chrome_*`/`mac_*` stubs).
+- **`catalog_search` tool** — included in `core`; lists groups with
+  counts and finds tools by name/description, so a profile-limited model
+  can discover the tools outside its selection and call them anyway.
+
+Selection only shapes `tools/list`. It never blocks a call: any tool in
+the full catalogue remains callable over MCP (and `/call`) regardless of
+the profile the client connected with.
 
 ## Connect a host
 
@@ -26,23 +58,24 @@ the same tool dispatcher with the same scopes and safety rules.
    note its base URL + a token.
 2. In the host's MCP configuration, add an **HTTP** server entry pointing
    at `http://HOST:8788/mcp` with header `Authorization: Bearer <token>`.
-   Generic JSON shape (field names vary slightly per host):
+   For a tool-capping client, append `?profile=core` to the URL. Generic
+   JSON shape (field names vary slightly per host):
 
 ```json
 {
   "mcpServers": {
     "arena-bridge": {
       "type": "http",
-      "url": "http://127.0.0.1:8788/mcp",
+      "url": "http://127.0.0.1:8788/mcp?profile=core",
       "headers": { "Authorization": "Bearer YOUR_TOKEN" }
     }
   }
 }
 ```
 
-3. The host calls `initialize` → `tools/list`; every tool (96 built-ins in
-   v3.1.1 plus plugins) appears with its schema, and the `instructions`
-   field gives the host agent the full usage/safety briefing.
+3. The host calls `initialize` → `tools/list`; the selected tools appear
+   with their schemas, and the `instructions` field gives the host agent
+   the full usage/safety briefing.
 
 Hosts that only speak stdio MCP need a stdio↔HTTP MCP proxy in front of
 the bridge; the bridge itself is HTTP-only by design (one binary).
@@ -53,8 +86,8 @@ the bridge; the bridge itself is HTTP-only by design (one binary).
 - **Bridge on a phone / remote host via tunnel:** hand the host the
   **read-only token** unless it truly must write/exec unsupervised.
   Scopes are enforced server-side — read-only hosts can call `read`-scope
-  tools (files, search, glob, git status/diff/log, diagnostics) and every
-  write/exec call returns 403.
+  tools (files, search, glob, git status/diff/log, diagnostics, skills,
+  catalogue) and every write/exec call returns 403.
 - Never commit a config file containing a real token.
 
 ## Smoke test without a host
@@ -62,15 +95,24 @@ the bridge; the bridge itself is HTTP-only by design (one binary).
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://127.0.0.1:8788/mcp | head -c 400
+
+# profile-limited variant:
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' 'http://127.0.0.1:8788/mcp?profile=core' | head -c 400
 ```
 
 ## Native agent capabilities (no MCP needed)
 
 The same dispatcher is available over `POST /call` for any simple HTTP
-client. Coding-agent style capabilities implemented natively:
+client. Agent-native capabilities implemented in the bridge itself:
 
 - `glob_files` (** patterns, hidden/special dirs skipped)
 - `git_status` / `git_diff` / `git_log` (structured, in any directory)
 - `apply_patch` (path-traversal screened, `git apply --check` first)
 - `todo_write` / `todo_read` (persisted multi-step task lists)
+- `skills_list` / `skill_read` (operator-installed `SKILL.md` packs)
+- `catalog_search` (discover tools/groups from inside a capped session)
 - numbered `read_file` output, `search_files`, background `start_process`
+- connectors: `web_fetch`, `dns_lookup`, `whois_lookup`, `ssl_cert_info`,
+  `video_probe`/`video_thumbnail`/`media_convert`, `telegram_send`,
+  `mastodon_post`, `agent_run` — see [CONNECTORS.md](CONNECTORS.md)

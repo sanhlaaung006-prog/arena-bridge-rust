@@ -10,6 +10,12 @@ tools with ordinary scopes. Two kinds:
    ([PLUGINS.md](PLUGINS.md)); anything with a CLI can become a connector
    (see the included yt-dlp example under `examples/connectors/`).
 
+All built-in connectors belong to the `connectors` catalogue group, so a
+catalogue-limited MCP client can select them explicitly with
+`?groups=connectors` (see [MCP.md](MCP.md)). The `doctor` tool reports
+each connector's state (`telegram_connector`, `mastodon_connector`,
+`agent_commands`, …) — "not configured" is a healthy state, not an error.
+
 ## Built-in connectors
 
 | Tool | What it does | Needs | Scope |
@@ -29,23 +35,32 @@ tools with ordinary scopes. Two kinds:
 ## Configuration & safety
 
 - Social connectors are **off until configured** in the bridge config file
-  (mode `0600`; token values are redacted from `config_get`/audit).
+  (mode `0600`; token values are redacted from `config_get`/audit — only
+  `telegram_configured` / `mastodon_configured` booleans surface).
   Posting additionally requires `"confirm": true` per call — an agent
   must never post speculatively.
 - `agent_run` is **deny-by-default**: `agent_commands` must list the exact
-  programs allowed (e.g. `["claude", "codex"]`). Output is capped like
-  `bash`; timeouts clamp to `bash_max_timeout_sec`.
+  programs allowed (e.g. `["claude", "codex"]`); anything else is a 403.
+  Two built-in argv templates exist (`claude -p {prompt}`,
+  `codex exec {prompt}`); other programs need a custom `argv` containing
+  `{prompt}`. Output is capped like `bash`; timeouts clamp to
+  `bash_max_timeout_sec`.
 - `web_fetch` refuses URL userinfo and only follows http/https; downloads
   are size-capped (`max_bytes`) so a hostile URL can't fill memory/disk.
+  Without `curl`, https returns 501 (the native fallback is HTTP-only) —
+  install `curl` or use `bash` explicitly.
 - Media tools write only inside `allowed_write_roots` (when set) and keep
   originals untouched unless you convert over them deliberately.
+- `whois_lookup` needs outbound port 43; on networks that block it the
+  honest error says so — fall back to `web_fetch` on a WHOIS web page.
 
 ## Unofficial / plugin connectors
 
 Any CLI can be wrapped as a plugin manifest — that's the intended path for
 unofficial integrations (media downloaders, `gh`-style APIs, scrapers you
 wrote). Included example: `examples/connectors/yt-dlp.{json,py}`
-(info + download via the `yt-dlp` binary when installed).
+(info + download via the `yt-dlp` binary when installed). The full plugin
+contract is in [PLUGINS.md](PLUGINS.md).
 
 ## Rules of the road
 

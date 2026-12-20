@@ -20,5 +20,12 @@
   "plugins_enabled": true,
   "plugins_dir": "",
   "plugin_timeout_sec": 30,
+  "skills_enabled": true,
+  "skills_dir": "",
+  "agent_commands": [],
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "mastodon_instance": "",
+  "mastodon_access_token": "",
   "write_pidfile": true
 }

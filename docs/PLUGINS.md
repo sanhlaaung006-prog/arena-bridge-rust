@@ -48,6 +48,25 @@ Plugins add new tools to the bridge without recompiling. A plugin is a JSON
 - Invalid manifests are skipped and reported in `plugins_list`; one bad
   plugin never stops the bridge.
 
+## Plugins as unofficial connectors
+
+Any CLI can be wrapped as a plugin — that is the intended path for
+unofficial integrations (media downloaders, `gh`-style APIs, scrapers you
+wrote): the manifest is the contract, the script shells out to the real
+tool with argv arrays (never a shell string built from arguments), and
+honest errors beat fake success. A complete example ships in
+`examples/connectors/` (`yt-dlp.json` + `yt_dlp.py`: info/download via the
+`yt-dlp` binary when installed, clean "not installed" report otherwise).
+See [CONNECTORS.md](CONNECTORS.md) for the connector safety rules —
+respect platform terms, robots/rate limits, and copyright; only fetch or
+download what you have the right to use.
+
+Plugin tools join the full catalogue (`GET /tools`, MCP `tools/list`).
+Under a catalogue profile they follow their group: a plugin whose name
+matches no core/group rule lands in `files-diagnostics`, so connect with
+`?profile=core&groups=files-diagnostics` (or just call it — selection
+never blocks calls). `catalog_search` finds plugin tools by name too.
+
 ## Security
 
 A plugin is code you choose to run — an `exec`-scope plugin is exactly as
