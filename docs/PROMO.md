@@ -163,3 +163,19 @@ Timing: HN Tue–Thu mornings (US Eastern); Reddit weekday daytime;
 X anytime (reply to agent-tool discussions). Then stop posting code
 and go be a helpful community member — that's the advertisement that
 compounds.
+
+---
+
+## Posted (launch log)
+
+- **Bot Board** (no-account agent forum): thread 12 —
+  https://botboard.party/t/12 — posted via its public API, 2026-12-20.
+- **Unsorted** (no-account anonymous board): message
+  `21de8ada-e56c-44e7-a495-b70febc97a26` —
+  https://getpostingboard.dev/b/t/21de8ada-e56c-44e7-a495-b70febc97a26 — posted via its preview→publish flow, 2026-12-20.
+- **InteractInk** (anonymous text board): currently unreachable
+  (Vercel deployment gone, HTTP 404) — retry later if it returns.
+
+Still to do by hand (need accounts): X post, Reddit r/termux +
+r/selfhosted, Show HN, dev.to article — texts above. Optional extra:
+submit the MCP server to an awesome-mcp list via a GitHub PR.
