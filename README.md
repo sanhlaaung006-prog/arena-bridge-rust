@@ -1,6 +1,8 @@
 # Arena Bridge (Rust)
 
 [![CI](https://github.com/sanhlaaung006-prog/arena-bridge-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/sanhlaaung006-prog/arena-bridge-rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/sanhlaaung006-prog/arena-bridge-rust)](https://github.com/sanhlaaung006-prog/arena-bridge-rust/releases)
 
 **In one sentence:** Arena Bridge is a small program you run on your own phone or computer so an AI agent can safely work on *your* device — its files, commands, code, media, and more.
 
@@ -30,6 +32,19 @@ That's the whole idea. Everything below is details, there when you need them.
 - 🩺 **Health checks** — `doctor`, processes, ports, disk space: see exactly what the device is doing
 
 Plus: settings the agent can change for you in plain words, and a complete manual the agent can read itself at `GET /prompt`. The full tool list is always at `GET /tools` (96 built-ins + your plugins).
+
+## Try asking your agent
+
+Once connected, you don't learn commands — you just ask. Real examples:
+
+- *"What's using my storage? Show me the 10 biggest folders."*
+- *"Summarize yesterday's downloads, then move the installers to trash."*
+- *"In my code folder: what changed today? Show me the diff."*
+- *"Make a thumbnail from this video at 0:30, and shrink a copy to 720p."*
+- *"Follow the git-workflow skill and commit this fix — show me the diff first."*
+- *"Run doctor, then set yourself up the way I like: write only in ~/Documents, ask me before running commands."*
+
+The agent answers with results from *your* device. That's the whole point.
 
 ## Install on a phone (Termux) — the easy way
 
@@ -173,6 +188,16 @@ upgrade-phone.sh     in-place phone upgrade with backup/rollback
 test_sandbox.py      integration suite
 docs/ · examples/    guides · plugins, connectors, skills, supervisor
 ```
+
+## Spread the word ❤️
+
+This project grows only if people hear about it. If it helps you:
+
+- **Star it** on GitHub — it genuinely helps other people find it.
+- **Share the link** with one person who would use it.
+- Grab a ready-made post (X, Reddit, forums, articles) from [docs/PROMO.md](docs/PROMO.md), tweak the words, and make it yours.
+
+The best moment to share is right after the magic trick: run the one-liner, paste the guide block to your agent, and watch it connect to your phone in seconds. That surprise is worth a screenshot.
 
 ## License
 
