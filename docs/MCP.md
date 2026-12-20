@@ -14,7 +14,7 @@ the same tool dispatcher with the same scopes and safety rules.
 |---|---|
 | `initialize` | protocolVersion, serverInfo, and `instructions` = the full agent prompt (`GET /prompt`) |
 | `ping` | `{}` |
-| `tools/list` | every built-in tool + every loaded plugin, with input schemas |
+| `tools/list` | every built-in tool + every loaded plugin, with input schemas (`?profile=core` or `?groups=a,b` on the URL — or `profile`/`groups` params — returns a slim selection for catalog-limited clients; `catalog_search` finds the rest) |
 | `tools/call` | runs the tool (scopes enforced); result as MCP text content |
 | `prompts/list`, `resources/list`, `resources/templates/list` | empty lists (tools-only server) |
 | `logging/setLevel` | accepted |
@@ -40,7 +40,7 @@ the same tool dispatcher with the same scopes and safety rules.
 }
 ```
 
-3. The host calls `initialize` → `tools/list`; every tool (82 built-ins in
+3. The host calls `initialize` → `tools/list`; every tool (96 built-ins in
    v3.1.1 plus plugins) appears with its schema, and the `instructions`
    field gives the host agent the full usage/safety briefing.
 

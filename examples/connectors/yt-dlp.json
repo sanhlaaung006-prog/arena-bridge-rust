@@ -1,0 +1,18 @@
+{
+  "name": "yt_dlp",
+  "description": "Unofficial connector: yt-dlp media info/download (respect copyright and site terms; needs yt-dlp on PATH)",
+  "command": ["python3", "yt_dlp.py"],
+  "scope": "exec",
+  "timeout_sec": 600,
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "op": {"type": "string", "description": "info (default) or download"},
+      "url": {"type": "string"},
+      "outdir": {"type": "string"},
+      "template": {"type": "string"}
+    },
+    "required": ["url"],
+    "additionalProperties": true
+  }
+}

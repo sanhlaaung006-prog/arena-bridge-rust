@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-const VERSION: &str = "3.1.1-rust.1";
+const VERSION: &str = "3.2.0-rust.1";
 const SYSTEM_PREFIXES: [&str; 6] = ["/system", "/vendor", "/proc", "/sys", "/dev", "/product"];
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -49,6 +49,13 @@ struct Config {
     plugins_enabled: bool,
     plugins_dir: PathBuf,
     plugin_timeout: u64,
+    skills_enabled: bool,
+    skills_dir: PathBuf,
+    agent_commands: Vec<String>,
+    telegram_bot_token: String,
+    telegram_chat_id: String,
+    mastodon_instance: String,
+    mastodon_access_token: String,
     raw: Value,
 }
 fn cfg() -> &'static Config { CONFIG.get().expect("config not loaded") }
@@ -92,6 +99,10 @@ fn default_raw() -> Value {
         "max_sessions": 32, "audit_enabled": true, "cors_allow_origin": "",
         "bash_env": {},
         "plugins_enabled": true, "plugins_dir": "", "plugin_timeout_sec": 30,
+        "skills_enabled": true, "skills_dir": "",
+        "agent_commands": [],
+        "telegram_bot_token": "", "telegram_chat_id": "",
+        "mastodon_instance": "", "mastodon_access_token": "",
         "write_pidfile": true
     })
 }
@@ -175,6 +186,16 @@ fn load_config(path: &Path, host_override: Option<&str>, port_override: u16) -> 
             path.parent().map(|x| x.join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"))
         } else { normalize_path_str(&p) }
     };
+    let skills_dir = {
+        let p = get_str(&raw, "skills_dir", "");
+        if p.is_empty() {
+            path.parent().map(|x| x.join("skills")).unwrap_or_else(|| PathBuf::from("skills"))
+        } else { normalize_path_str(&p) }
+    };
+    let agent_commands: Vec<String> = raw.get("agent_commands").and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
+    let telegram_chat_id = raw.get("telegram_chat_id")
+        .map(|v| v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())).unwrap_or_default();
     let bash_env: HashMap<String, String> = raw.get("bash_env").and_then(|v| v.as_object())
         .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|val| (k.clone(), val.to_string()))).collect())
         .unwrap_or_default();
@@ -197,6 +218,13 @@ fn load_config(path: &Path, host_override: Option<&str>, port_override: u16) -> 
         plugins_enabled: get_bool(&raw, "plugins_enabled", true),
         plugins_dir,
         plugin_timeout: get_u64(&raw, "plugin_timeout_sec", 30),
+        skills_enabled: get_bool(&raw, "skills_enabled", true),
+        skills_dir,
+        agent_commands,
+        telegram_bot_token: get_str(&raw, "telegram_bot_token", ""),
+        telegram_chat_id,
+        mastodon_instance: get_str(&raw, "mastodon_instance", ""),
+        mastodon_access_token: get_str(&raw, "mastodon_access_token", ""),
         raw,
     }
 }
@@ -1229,7 +1257,8 @@ const CONFIG_MUTABLE_KEYS: &[&str] = &[
     "rate_limit_per_min", "bash_default_timeout_sec", "bash_max_timeout_sec",
     "max_upload_mb", "max_call_mb", "audit_max_mb", "tool_output_cap_chars",
     "plugin_timeout_sec", "plugins_enabled", "max_sessions", "audit_enabled",
-    "file_read_max_mb",
+    "file_read_max_mb", "skills_enabled", "skills_dir", "agent_commands",
+    "telegram_bot_token", "telegram_chat_id", "mastodon_instance", "mastodon_access_token",
 ];
 fn t_config_get(_args: &Value) -> TResult<Value> {
     let c = cfg();
@@ -1255,6 +1284,11 @@ fn t_config_get(_args: &Value) -> TResult<Value> {
             "plugins_dir": c.plugins_dir.display().to_string(),
             "plugin_timeout_sec": c.plugin_timeout,
             "plugins_loaded": plugin_count(),
+            "skills_enabled": c.skills_enabled,
+            "skills_dir": c.skills_dir.display().to_string(),
+            "agent_commands": c.agent_commands,
+            "telegram_configured": !c.telegram_bot_token.is_empty() && !c.telegram_chat_id.is_empty(),
+            "mastodon_configured": !c.mastodon_instance.is_empty() && !c.mastodon_access_token.is_empty(),
             "admin_token_configured": !c.admin_hashes.is_empty(),
             "readonly_token_configured": c.readonly_hash.is_some(),
             "tools_count": catalog().len(),
@@ -1278,7 +1312,12 @@ fn t_config_set(args: &Value) -> TResult<Value> {
                 }
             }
             "bash_env" => { if !v.is_object() { return err(400, "bash_env must be an object"); } }
-            "plugins_enabled" | "audit_enabled" => {
+            "agent_commands" => {
+                if !v.as_array().map(|a| a.iter().all(|x| x.as_str().is_some())).unwrap_or(false) {
+                    return err(400, "agent_commands must be an array of strings");
+                }
+            }
+            "plugins_enabled" | "audit_enabled" | "skills_enabled" => {
                 if v.as_bool().is_none() { return err(400, "must be a boolean"); }
             }
             "rate_limit_per_min" | "bash_default_timeout_sec" | "bash_max_timeout_sec" | "max_upload_mb"
@@ -1315,6 +1354,12 @@ fn t_doctor(args: &Value) -> TResult<Value> {
     let perrs = plugin_errors().lock().map(|g| g.len()).unwrap_or(0);
     push("plugins", perrs == 0,
          format!("enabled={} loaded={} errors={} dir={}", cfg().plugins_enabled, plugin_count(), perrs, cfg().plugins_dir.display()), &mut checks);
+    push("skills", true, format!("enabled={} dir={}", cfg().skills_enabled, cfg().skills_dir.display()), &mut checks);
+    push("telegram_connector", true, if !cfg().telegram_bot_token.is_empty() && !cfg().telegram_chat_id.is_empty() {
+        "configured (values hidden)".into() } else { "not configured (optional)".into() }, &mut checks);
+    push("mastodon_connector", true, if !cfg().mastodon_instance.is_empty() && !cfg().mastodon_access_token.is_empty() {
+        "configured (values hidden)".into() } else { "not configured (optional)".into() }, &mut checks);
+    push("agent_commands", true, format!("{} program(s) allowlisted for agent_run", cfg().agent_commands.len()), &mut checks);
     push("bridge_pidfile", pidfile_info("bridge.pid") != Value::Null, "bridge.pid present".into(), &mut checks);
     push("tunnel_pidfile", pidfile_info("tunnel.pid") != Value::Null, "tunnel.pid present".into(), &mut checks);
     let progs: Vec<String> = args.get("programs").and_then(|v| v.as_array())
@@ -1695,18 +1740,570 @@ fn t_todo_read(_args: &Value) -> TResult<Value> {
     Ok(json!({"todos": todos, "count": todos.len()}))
 }
 
+// ---------------- catalog profiles / search ----------------
+const CORE_TOOL_NAMES: &[&str] = &[
+    "bash", "read_file", "write_file", "edit_file", "list_dir", "search_files",
+    "glob_files", "delete_path", "file_get", "file_put",
+    "start_process", "read_process_output", "write_process", "kill_process", "list_processes",
+    "sysinfo", "doctor", "tool_which", "process_list", "port_list", "disk_usage",
+    "file_stat", "hash_file",
+    "git_status", "git_diff", "git_log", "apply_patch",
+    "todo_read", "todo_write", "skills_list", "skill_read",
+    "web_fetch", "dns_lookup", "video_probe", "media_convert",
+    "config_get", "plugins_list", "catalog_search",
+];
+fn tool_name_of(t: &Value) -> String {
+    t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+fn tool_group(name: &str) -> &'static str {
+    if name.starts_with("git_") || name == "apply_patch" || name == "glob_files" { return "code"; }
+    if ["bash", "start_process", "read_process_output", "write_process", "kill_process",
+        "list_processes", "exec"].contains(&name) { return "exec"; }
+    if ["telegram_send", "mastodon_post", "web_fetch", "open_url", "dns_lookup",
+        "whois_lookup", "ssl_cert_info", "video_probe", "video_thumbnail",
+        "media_convert", "agent_run"].contains(&name) { return "connectors"; }
+    if ["config_get", "config_set", "plugins_list", "plugin_reload", "skills_list",
+        "skill_read", "todo_read", "todo_write", "catalog_search"].contains(&name) { return "agent"; }
+    if name.starts_with("chrome_") || name.starts_with("mac_") { return "desktop-stubs"; }
+    "files-diagnostics"
+}
+fn catalog_filtered(profile: &str, groups: &[String]) -> Vec<Value> {
+    let all = catalog();
+    if profile == "core" {
+        return all.into_iter().filter(|t| CORE_TOOL_NAMES.contains(&tool_name_of(t).as_str())).collect();
+    }
+    if !groups.is_empty() {
+        return all.into_iter().filter(|t| groups.iter().any(|g| g == tool_group(&tool_name_of(t)))).collect();
+    }
+    all
+}
+fn t_catalog_search(args: &Value) -> TResult<Value> {
+    let q = arg_str(args, "query").unwrap_or("").to_lowercase();
+    let group = arg_str(args, "group").unwrap_or("").to_lowercase();
+    let limit = arg_u64(args, "limit", 20).clamp(1, 100) as usize;
+    let mut out: Vec<Value> = Vec::new();
+    let mut total = 0usize;
+    for t in catalog() {
+        let name = tool_name_of(&t);
+        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        let g = tool_group(&name);
+        if !group.is_empty() && g != group { continue; }
+        if !q.is_empty() && !name.to_lowercase().contains(&q) && !desc.to_lowercase().contains(&q) { continue; }
+        total += 1;
+        if out.len() < limit {
+            out.push(json!({"name": name, "description": desc, "group": g}));
+        }
+    }
+    Ok(json!({"query": q, "group": group, "total": total, "tools": out,
+              "note": "Full catalog search — use this to discover tools outside a reduced MCP profile (profile=core)."}))
+}
+
+// ---------------- skills (agent-readable instruction packs) ----------------
+fn skill_dirs() -> Vec<PathBuf> {
+    let root = cfg().skills_dir.clone();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && p.join("SKILL.md").is_file() { dirs.push(p); }
+        }
+    }
+    dirs.sort();
+    dirs
+}
+fn skill_meta(dir: &Path) -> (String, String, PathBuf) {
+    let path = dir.join("SKILL.md");
+    let content = fs::read_to_string(&path).unwrap_or_default();
+    let mut name = dir.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let mut desc = String::new();
+    for line in content.lines().take(40) {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("name:") {
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() { name = v.to_string(); }
+        } else if let Some(v) = l.strip_prefix("description:") {
+            desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if desc.is_empty() && l.starts_with("# ") {
+            desc = l[2..].trim().to_string();
+        }
+    }
+    (name, desc, path)
+}
+fn t_skills_list(_args: &Value) -> TResult<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    if cfg().skills_enabled {
+        for d in skill_dirs() {
+            let (name, desc, path) = skill_meta(&d);
+            out.push(json!({"name": name, "description": desc, "path": path.display().to_string()}));
+        }
+    }
+    Ok(json!({"enabled": cfg().skills_enabled, "dir": cfg().skills_dir.display().to_string(),
+              "skills": out, "count": out.len(),
+              "note": "Skills are instruction packs (SKILL.md). Read one with skill_read, then follow it with the normal tools."}))
+}
+fn t_skill_read(args: &Value) -> TResult<Value> {
+    if !cfg().skills_enabled { return err(403, "skills are disabled by config (skills_enabled=false)"); }
+    let want = arg_str(args, "name").or_else(|| arg_str(args, "skill")).unwrap_or("");
+    if want.is_empty() || want.contains('/') || want.contains('\\') || want == ".." {
+        return err(400, "name required (no path separators)");
+    }
+    for d in skill_dirs() {
+        let (name, desc, path) = skill_meta(&d);
+        let dirname = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        if name == want || dirname == want {
+            let text = fs::read_to_string(&path).map_err(|e| ApiError::new(500, e.to_string()))?;
+            let (content, trunc) = cap_text(&text, cfg().tool_output_cap);
+            return Ok(json!({"name": name, "description": desc, "path": path.display().to_string(),
+                             "content": content, "truncated": trunc}));
+        }
+    }
+    err(404, format!("skill not found: {} (see skills_list)", want))
+}
+
+// ---------------- URLs / web fetch ----------------
+fn validate_http_url(url: &str) -> TResult<()> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| ApiError::new(400, "url must be http:// or https://"))?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return err(400, "only http/https URLs are supported");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return err(400, "url authority missing or userinfo not allowed");
+    }
+    if !authority.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)) {
+        return err(400, "url authority has invalid characters");
+    }
+    Ok(())
+}
+fn parse_authority(authority: &str, default_port: u16) -> TResult<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, after)) => {
+                let port = if let Some(p) = after.strip_prefix(':') {
+                    p.parse::<u16>().map_err(|_| ApiError::new(400, "bad port"))?
+                } else { default_port };
+                return Ok((host.to_string(), port));
+            }
+            None => return err(400, "bad ipv6 authority"),
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+            Ok((h.to_string(), p.parse::<u16>().map_err(|_| ApiError::new(400, "bad port"))?))
+        }
+        _ => Ok((authority.to_string(), default_port)),
+    }
+}
+fn hostport_from_target(target: &str, default_port: u16) -> TResult<(String, u16)> {
+    let s = target.split("://").last().unwrap_or(target);
+    let s = s.split('@').last().unwrap_or(s);
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    parse_authority(authority, default_port)
+}
+fn fetch_http_native(url: &str, timeout: u64, max_bytes: usize, headers_only: bool)
+    -> TResult<(u16, String, String)>
+{
+    use std::net::ToSocketAddrs;
+    let mut current = url.to_string();
+    for _hop in 0..=5 {
+        let rest = current.strip_prefix("http://").ok_or_else(|| ApiError::new(501, "native fetch is http-only (install curl for https)"))?;
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], rest[i..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+        let (host, port) = parse_authority(authority, 80)?;
+        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port).to_socket_addrs()
+            .map_err(|e| ApiError::new(502, format!("DNS failed: {}", e)))?.collect();
+        let addr = addrs.first().ok_or_else(|| ApiError::new(502, "DNS returned no addresses"))?;
+        let mut stream = std::net::TcpStream::connect_timeout(addr, Duration::from_secs(timeout.max(1)))
+            .map_err(|e| ApiError::new(502, format!("connect failed: {}", e)))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout.max(1))));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout.max(1))));
+        let method = if headers_only { "HEAD" } else { "GET" };
+        let req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: arena-bridge\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                          method, path, authority);
+        stream.write_all(req.as_bytes()).map_err(|e| ApiError::new(502, e.to_string()))?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 16384];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => { buf.extend_from_slice(&chunk[..n]); if buf.len() > max_bytes { break; } }
+                Err(_) => break,
+            }
+        }
+        let split_at = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        let (headers, body_bytes) = match split_at {
+            Some(i) => (String::from_utf8_lossy(&buf[..i]).to_string(),
+                        if headers_only { Vec::new() } else { buf[i + 4..].to_vec() }),
+            None => (String::from_utf8_lossy(&buf).to_string(), Vec::new()),
+        };
+        let status: u16 = headers.lines().next().and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|x| x.parse().ok()).unwrap_or(0);
+        if (300..400).contains(&status) && !headers_only {
+            let loc = headers.lines().find(|l| l.to_lowercase().starts_with("location:"))
+                .map(|l| l.splitn(2, ':').nth(1).unwrap_or("").trim().to_string()).unwrap_or_default();
+            if loc.starts_with("http://") { current = loc; continue; }
+            if loc.starts_with("https://") {
+                return err(501, "redirect to https:// needs curl (not installed)");
+            }
+        }
+        return Ok((status, headers, String::from_utf8_lossy(&body_bytes).to_string()));
+    }
+    err(502, "too many redirects")
+}
+fn t_web_fetch(args: &Value) -> TResult<Value> {
+    let url = arg_str(args, "url").unwrap_or("");
+    validate_http_url(url)?;
+    let timeout = arg_u64(args, "timeout_sec", 30).clamp(1, 120);
+    let max_bytes = arg_u64(args, "max_bytes", 1_000_000).clamp(1000, 5_000_000) as usize;
+    let headers_only = args.get("headers_only").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(curl) = which("curl") {
+        let mut argv: Vec<String> = vec![curl, "-sS".into(), "-L".into(), "--max-redirs".into(), "5".into(),
+            "--max-time".into(), timeout.to_string(), "-A".into(), "arena-bridge/3.2".into(),
+            "--max-filesize".into(), max_bytes.to_string()];
+        if headers_only {
+            argv.push("-I".into());
+        } else {
+            argv.push("-w".into());
+            argv.push("\n__ARENA_HTTP_CODE__:%{http_code}".into());
+        }
+        argv.push(url.to_string());
+        let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+        let cap = run_argv(&refs, timeout + 5);
+        let mut text = cap.stdout.clone();
+        let mut status: u16 = 0;
+        if headers_only {
+            for line in text.lines().rev() {
+                if line.starts_with("HTTP/") {
+                    status = line.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    break;
+                }
+            }
+        } else if let Some(idx) = text.rfind("\n__ARENA_HTTP_CODE__:") {
+            status = text[idx + "\n__ARENA_HTTP_CODE__:".len()..].trim().parse().unwrap_or(0);
+            text = text[..idx].to_string();
+        }
+        let (body, trunc) = cap_text(&text, max_bytes);
+        return Ok(json!({"ok": cap.code == Some(0), "url": url, "http_status": status,
+                         "headers_only": headers_only, "via": "curl",
+                         "text": if headers_only { String::new() } else { body.clone() },
+                         "headers": if headers_only { body } else { String::new() },
+                         "truncated": trunc, "exit_code": cap.code,
+                         "error": cap_text(cap.stderr.trim(), 2000).0}));
+    }
+    if url.to_lowercase().starts_with("https://") {
+        return err(501, "https fetch needs curl (not installed on this host)");
+    }
+    let (status, headers, body) = fetch_http_native(url, timeout, max_bytes, headers_only)?;
+    let (text, trunc) = cap_text(&body, max_bytes);
+    Ok(json!({"ok": (200..300).contains(&status), "url": url, "http_status": status,
+              "headers_only": headers_only, "via": "native-http",
+              "text": text, "headers": headers, "truncated": trunc}))
+}
+fn t_open_url(args: &Value) -> TResult<Value> {
+    let url = arg_str(args, "url").unwrap_or("");
+    validate_http_url(url)?;
+    let candidates: Vec<&str> = match std::env::consts::OS {
+        "android" => vec!["termux-open-url", "xdg-open"],
+        "macos" => vec!["open"],
+        "windows" => vec!["cmd"],
+        _ => vec!["xdg-open", "termux-open-url"],
+    };
+    for name in candidates {
+        if let Some(path) = which(name) {
+            let cap = if name == "cmd" {
+                run_argv(&[&path, "/C", "start", "", url], 15)
+            } else {
+                run_argv(&[&path, url], 15)
+            };
+            return Ok(json!({"ok": cap.code == Some(0), "via": name, "url": url,
+                             "exit_code": cap.code,
+                             "detail": cap_text(cap.stderr.trim(), 1000).0}));
+        }
+    }
+    err(501, "no URL opener found on this host (xdg-open/open/termux-open-url)")
+}
+
+// ---------------- OSINT basics ----------------
+fn t_dns_lookup(args: &Value) -> TResult<Value> {
+    use std::net::ToSocketAddrs;
+    let host_raw = arg_str(args, "host").or_else(|| arg_str(args, "domain")).unwrap_or("");
+    let host = host_raw.split("://").last().unwrap_or(host_raw).split('/').next().unwrap_or("").trim();
+    if host.is_empty() { return err(400, "host required"); }
+    match (host, 0u16).to_socket_addrs() {
+        Ok(iter) => {
+            let addrs: Vec<String> = iter.map(|a| a.ip().to_string()).collect::<std::collections::HashSet<_>>()
+                .into_iter().collect();
+            Ok(json!({"ok": !addrs.is_empty(), "host": host, "addresses": addrs}))
+        }
+        Err(e) => Ok(json!({"ok": false, "host": host, "addresses": [], "error": e.to_string()})),
+    }
+}
+fn tcp_query_text(host: &str, port: u16, payload: &str, timeout: u64, cap: usize) -> TResult<String> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()
+        .map_err(|e| ApiError::new(502, format!("resolve {} failed: {}", host, e)))?.collect();
+    let addr = addrs.first().ok_or_else(|| ApiError::new(502, "no addresses"))?;
+    let mut stream = std::net::TcpStream::connect_timeout(addr, Duration::from_secs(timeout.max(1)))
+        .map_err(|e| ApiError::new(502, format!("connect {}:{} failed: {}", host, port, e)))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout.max(1))));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout.max(1))));
+    stream.write_all(payload.as_bytes()).map_err(|e| ApiError::new(502, e.to_string()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => { buf.extend_from_slice(&chunk[..n]); if buf.len() > cap { break; } }
+            Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+fn t_whois_lookup(args: &Value) -> TResult<Value> {
+    let target = arg_str(args, "target").or_else(|| arg_str(args, "query")).or_else(|| arg_str(args, "domain"))
+        .unwrap_or("").trim();
+    if target.is_empty() || target.len() > 253
+        || !target.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c)) {
+        return err(400, "target must be a domain or IP (letters/digits/._- only)");
+    }
+    let is_ip = target.parse::<std::net::IpAddr>().is_ok();
+    let server = if is_ip { "whois.arin.net" } else { "whois.iana.org" };
+    let text = tcp_query_text(server, 43, &format!("{}\r\n", target), 10, 200_000)?;
+    let mut referral = String::new();
+    let mut full = text.clone();
+    for line in text.lines() {
+        if line.to_lowercase().starts_with("referralserver:") {
+            if let Some(rest) = line.splitn(2, ':').nth(1) {
+                let r = rest.trim().strip_prefix("whois://").unwrap_or(rest.trim());
+                let rhost = r.split(['/', ':']).next().unwrap_or("").to_string();
+                if !rhost.is_empty() && rhost != server {
+                    referral = rhost.clone();
+                    if let Ok(more) = tcp_query_text(&rhost, 43, &format!("{}\r\n", target), 10, 200_000) {
+                        full = format!("{}\n--- referral: {} ---\n{}", text, rhost, more);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let (out, trunc) = cap_text(&full, cfg().tool_output_cap);
+    Ok(json!({"ok": true, "target": target, "server": server, "referral": referral,
+              "text": out, "truncated": trunc}))
+}
+fn t_ssl_cert_info(args: &Value) -> TResult<Value> {
+    if which("openssl").is_none() { return err(501, "openssl not found on this host"); }
+    let target = arg_str(args, "host").or_else(|| arg_str(args, "url")).or_else(|| arg_str(args, "target"))
+        .unwrap_or("");
+    if target.is_empty() { return err(400, "host required"); }
+    let (host, port) = hostport_from_target(target, 443)?;
+    let hp = format!("{}:{}", host, port);
+    let mut cmd = Command::new("openssl");
+    cmd.args(["s_client", "-connect", &hp, "-servername", &host, "-showcerts"]);
+    let cap = run_capture_stdin(cmd, b"", 20);
+    let combined = format!("{}\n{}", cap.stdout, cap.stderr);
+    let mut lines: Vec<String> = Vec::new();
+    for line in combined.lines() {
+        let l = line.trim();
+        if l.contains("subject=") || l.contains("issuer=") || l.contains("NotBefore")
+            || l.contains("NotAfter") || l.contains("Verify return code")
+            || l.starts_with("Protocol") || l.starts_with("Cipher") {
+            lines.push(l.chars().take(300).collect());
+            if lines.len() >= 30 { break; }
+        }
+    }
+    Ok(json!({"ok": !lines.is_empty(), "host": host, "port": port,
+              "exit_code": cap.code, "cert_lines": lines, "timed_out": cap.timed_out}))
+}
+
+// ---------------- media (ffmpeg) ----------------
+fn t_video_probe(args: &Value) -> TResult<Value> {
+    if which("ffprobe").is_none() { return err(501, "ffprobe not found (install ffmpeg)"); }
+    let input = check_read_path(arg_str(args, "path").or_else(|| arg_str(args, "input")).unwrap_or(""))?;
+    let inp = input.to_string_lossy().to_string();
+    let cap = run_argv(&["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", &inp], 60);
+    let media: Value = serde_json::from_str(&cap.stdout).unwrap_or(Value::Null);
+    Ok(json!({"ok": cap.code == Some(0), "input": inp, "exit_code": cap.code, "media": media,
+              "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_video_thumbnail(args: &Value) -> TResult<Value> {
+    if which("ffmpeg").is_none() { return err(501, "ffmpeg not found (install ffmpeg)"); }
+    let input = check_read_path(arg_str(args, "path").or_else(|| arg_str(args, "input")).unwrap_or(""))?;
+    let output = check_write_path(arg_str(args, "output").unwrap_or(""))?;
+    if let Some(parent) = output.parent() { let _ = fs::create_dir_all(parent); }
+    let at = args.get("at_sec").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let inp = input.to_string_lossy().to_string();
+    let outp = output.to_string_lossy().to_string();
+    let at_s = format!("{}", at);
+    let cap = run_argv(&["ffmpeg", "-y", "-ss", &at_s, "-i", &inp, "-frames:v", "1", "-q:v", "2", &outp], 120);
+    let size = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({"ok": cap.code == Some(0) && size > 0, "input": inp, "output": outp,
+              "size": size, "exit_code": cap.code,
+              "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_media_convert(args: &Value) -> TResult<Value> {
+    if which("ffmpeg").is_none() { return err(501, "ffmpeg not found (install ffmpeg)"); }
+    let input = check_read_path(arg_str(args, "path").or_else(|| arg_str(args, "input")).unwrap_or(""))?;
+    let output = check_write_path(arg_str(args, "output").unwrap_or(""))?;
+    if let Some(parent) = output.parent() { let _ = fs::create_dir_all(parent); }
+    let mut argv: Vec<String> = vec!["ffmpeg".into(), "-y".into(), "-i".into(),
+                                     input.to_string_lossy().to_string()];
+    if let Some(extra) = args.get("extra_args").and_then(|v| v.as_array()) {
+        if extra.len() > 20 { return err(400, "at most 20 extra_args"); }
+        for item in extra {
+            let s = item.as_str().ok_or_else(|| ApiError::new(400, "extra_args must be strings"))?;
+            if s.len() > 200 || s.contains('\n') { return err(400, "extra_args item too long/multiline"); }
+            argv.push(s.to_string());
+        }
+    }
+    argv.push(output.to_string_lossy().to_string());
+    let timeout = arg_u64(args, "timeout_sec", 300).clamp(1, cfg().bash_max_timeout);
+    let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+    let cap = run_argv(&refs, timeout);
+    let size = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({"ok": cap.code == Some(0) && size > 0, "input": input.display().to_string(),
+              "output": output.display().to_string(), "size": size, "exit_code": cap.code,
+              "timed_out": cap.timed_out, "duration_ms": cap.ms,
+              "detail": cap_text(cap.stderr.trim(), 3000).0}))
+}
+
+// ---------------- social connectors (configured, confirm-gated) ----------------
+fn curl_json_post(url: &str, bearer: Option<&str>, payload: &Value, timeout: u64) -> Capture {
+    let mut argv: Vec<String> = vec!["curl".into(), "-sS".into(), "--max-time".into(),
+        timeout.to_string(), "-H".into(), "Content-Type: application/json".into()];
+    if let Some(tok) = bearer {
+        argv.push("-H".into());
+        argv.push(format!("Authorization: Bearer {}", tok));
+    }
+    argv.push("--data".into());
+    argv.push("@-".into());
+    argv.push(url.to_string());
+    let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+    let mut cmd = Command::new("curl");
+    cmd.args(&refs[1..]);
+    run_capture_stdin(cmd, serde_json::to_string(payload).unwrap_or_default().as_bytes(), timeout + 5)
+}
+fn t_telegram_send(args: &Value) -> TResult<Value> {
+    let token = cfg().telegram_bot_token.clone();
+    let chat_id = cfg().telegram_chat_id.clone();
+    if token.is_empty() || chat_id.is_empty() {
+        return Ok(json!({"ok": false, "configured": false,
+                         "detail": "set telegram_bot_token + telegram_chat_id in config to enable"}));
+    }
+    if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return err(403, "telegram_send requires confirm:true (external side effect)");
+    }
+    if which("curl").is_none() { return err(501, "curl not found on this host"); }
+    let message = arg_str(args, "message").or_else(|| arg_str(args, "text")).unwrap_or("");
+    if message.is_empty() { return err(400, "message required"); }
+    let mut payload = json!({"chat_id": chat_id, "text": message});
+    if let Some(pm) = arg_str(args, "parse_mode") {
+        payload.as_object_mut().map(|m| m.insert("parse_mode".into(), json!(pm)));
+    }
+    let url = format!("https://api.telegram.org/bot{}/sendMessage", token);
+    let cap = curl_json_post(&url, None, &payload, 20);
+    let parsed: Value = serde_json::from_str(&cap.stdout).unwrap_or(Value::Null);
+    let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(json!({"ok": ok, "via": "telegram-bot-api", "response": parsed,
+              "exit_code": cap.code, "detail": cap_text(cap.stderr.trim(), 1000).0}))
+}
+fn t_mastodon_post(args: &Value) -> TResult<Value> {
+    let instance_raw = cfg().mastodon_instance.clone();
+    let token = cfg().mastodon_access_token.clone();
+    if instance_raw.is_empty() || token.is_empty() {
+        return Ok(json!({"ok": false, "configured": false,
+                         "detail": "set mastodon_instance + mastodon_access_token in config to enable"}));
+    }
+    if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return err(403, "mastodon_post requires confirm:true (external side effect)");
+    }
+    if which("curl").is_none() { return err(501, "curl not found on this host"); }
+    let message = arg_str(args, "message").or_else(|| arg_str(args, "text")).unwrap_or("");
+    if message.is_empty() { return err(400, "message required"); }
+    let instance = instance_raw.trim_end_matches('/')
+        .strip_prefix("https://").unwrap_or(instance_raw.trim_end_matches('/'));
+    if instance.is_empty() || instance.contains('/') || !instance.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c)) {
+        return err(400, "mastodon_instance must be a bare host like mastodon.social");
+    }
+    let visibility = arg_str(args, "visibility").unwrap_or("public");
+    if !["public", "unlisted", "private", "followers"].contains(&visibility) {
+        return err(400, "visibility must be public|unlisted|private|followers");
+    }
+    let payload = json!({"status": message, "visibility": visibility});
+    let url = format!("https://{}/api/v1/statuses", instance);
+    let cap = curl_json_post(&url, Some(&token), &payload, 20);
+    let parsed: Value = serde_json::from_str(&cap.stdout).unwrap_or(Value::Null);
+    Ok(json!({"ok": cap.code == Some(0) && parsed.get("id").is_some(),
+              "via": "mastodon-api", "instance": instance,
+              "response": parsed, "exit_code": cap.code,
+              "detail": cap_text(cap.stderr.trim(), 1000).0}))
+}
+
+// ---------------- sub-agent runner (allowlisted CLIs) ----------------
+fn t_agent_run(args: &Value) -> TResult<Value> {
+    let program = arg_str(args, "program").unwrap_or("").trim();
+    if program.is_empty() { return err(400, "program required"); }
+    let prog_name = Path::new(program).file_name().map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|| program.to_string());
+    let allowed = cfg().agent_commands.iter().any(|a| {
+        a == program
+            || Path::new(a).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default() == prog_name
+    });
+    if !allowed {
+        return err(403, format!("program '{}' is not in agent_commands config allowlist", prog_name));
+    }
+    let prompt = arg_str(args, "prompt").ok_or_else(|| ApiError::new(400, "prompt required"))?;
+    let mut argv: Vec<String> = Vec::new();
+    let custom = args.get("argv").and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<String>>());
+    if let Some(tpl) = custom {
+        if tpl.is_empty() { return err(400, "argv must be non-empty"); }
+        let mut replaced = false;
+        for a in tpl {
+            if a.contains("{prompt}") { replaced = true; argv.push(a.replace("{prompt}", prompt)); }
+            else { argv.push(a); }
+        }
+        if !replaced { argv.push(prompt.to_string()); }
+    } else {
+        argv = match prog_name.as_str() {
+            "claude" => vec![program.to_string(), "-p".into(), prompt.to_string()],
+            "codex" => vec![program.to_string(), "exec".into(), prompt.to_string()],
+            _ => return err(400, format!("no built-in argv template for '{}' (pass argv with {{prompt}})", prog_name)),
+        };
+    }
+    if which(&argv[0]).is_none() {
+        return err(501, format!("agent program not found on this host: {}", argv[0]));
+    }
+    let cwd = git_dir_arg(args)?;
+    let timeout = arg_u64(args, "timeout_sec", 300).clamp(1, cfg().bash_max_timeout);
+    let mut cmd = Command::new(&argv[0]);
+    if argv.len() > 1 { cmd.args(&argv[1..]); }
+    cmd.current_dir(&cwd);
+    let cap = run_capture(cmd, timeout);
+    let (o, ot) = cap_text(&cap.stdout, cfg().tool_output_cap);
+    let (e, et) = cap_text(&cap.stderr, cfg().tool_output_cap);
+    Ok(json!({"ok": cap.code == Some(0), "program": prog_name, "argv": argv,
+              "cwd": cwd.display().to_string(), "exit_code": cap.code,
+              "timed_out": cap.timed_out, "duration_ms": cap.ms,
+              "stdout": o, "stderr": e, "stdout_truncated": ot, "stderr_truncated": et}))
+}
+
 fn builtin_scope_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "bash" | "start_process" | "read_process_output" | "write_process" | "kill_process"
         | "adb_connect" | "adb_shell" | "wake_lock" | "wake_unlock"
-        | "config_set" | "plugin_reload" | "apply_patch" => "exec",
+        | "config_set" | "plugin_reload" | "apply_patch" | "open_url" | "video_thumbnail"
+        | "media_convert" | "telegram_send" | "mastodon_post" | "agent_run" => "exec",
         "write_file" | "edit_file" | "delete_path" | "file_put" | "log_note" | "notify_user"
         | "todo_write" => "write",
         "read_file" | "list_dir" | "search_files" | "file_get" | "sysinfo" | "audit_log"
         | "audit_artifact" | "list_processes" | "adb_devices" | "telegram_inbox" | "telegram_status"
         | "config_get" | "doctor" | "tool_which" | "file_stat" | "disk_usage" | "file_tail"
         | "hash_file" | "process_list" | "port_list" | "plugins_list"
-        | "glob_files" | "git_status" | "git_diff" | "git_log" | "todo_read" => "read",
+        | "glob_files" | "git_status" | "git_diff" | "git_log" | "todo_read"
+        | "skills_list" | "skill_read" | "catalog_search" | "web_fetch" | "dns_lookup"
+        | "whois_lookup" | "ssl_cert_info" | "video_probe" => "read",
         "chrome_launch" | "chrome_profiles" | "chrome_attach" | "chrome_tabs" | "chrome_activate" | "chrome_open"
         | "chrome_navigate" | "chrome_snapshot" | "chrome_observe" | "chrome_fill_editor" | "chrome_wait_for"
         | "chrome_click" | "chrome_type" | "chrome_press" | "chrome_screenshot" | "chrome_evaluate" | "chrome_stop"
@@ -1774,6 +2371,20 @@ fn dispatch(tool: &str, args: &Value, scope: &str) -> TResult<Value> {
         "apply_patch" => t_apply_patch(args),
         "todo_write" => t_todo_write(args),
         "todo_read" => t_todo_read(args),
+        "catalog_search" => t_catalog_search(args),
+        "skills_list" => t_skills_list(args),
+        "skill_read" => t_skill_read(args),
+        "web_fetch" => t_web_fetch(args),
+        "open_url" => t_open_url(args),
+        "dns_lookup" => t_dns_lookup(args),
+        "whois_lookup" => t_whois_lookup(args),
+        "ssl_cert_info" => t_ssl_cert_info(args),
+        "video_probe" => t_video_probe(args),
+        "video_thumbnail" => t_video_thumbnail(args),
+        "media_convert" => t_media_convert(args),
+        "telegram_send" => t_telegram_send(args),
+        "mastodon_post" => t_mastodon_post(args),
+        "agent_run" => t_agent_run(args),
         _ => match plugin_by_name(tool) {
             Some(p) => run_plugin(&p, args),
             None => err(404, format!("unknown tool: {}", tool)),
@@ -1870,6 +2481,33 @@ fn catalog() -> Vec<Value> {
         tool_obj_full("todo_write", "Replace the agent todo list (persisted in the bridge data dir).",
             json!({"todos": {"type": "array", "items": o}}), json!(["todos"])),
         tool_obj("todo_read", "Read the persisted agent todo list."),
+        tool_obj_full("catalog_search", "Search the full tool catalog by keyword/group (finds tools outside a reduced MCP profile).",
+            json!({"query": s, "group": s, "limit": i}), json!([])),
+        tool_obj("skills_list", "List available skills (SKILL.md instruction packs)."),
+        tool_obj_full("skill_read", "Read one skill's instructions (SKILL.md).",
+            json!({"name": s}), json!(["name"])),
+        tool_obj_full("web_fetch", "Fetch an http(s) URL via curl (or native http). Headers-only mode available.",
+            json!({"url": s, "timeout_sec": i, "max_bytes": i, "headers_only": b}), json!(["url"])),
+        tool_obj_full("open_url", "Open a URL in the host browser/opener. Admin only.",
+            json!({"url": s}), json!(["url"])),
+        tool_obj_full("dns_lookup", "Resolve a hostname/IP (OSINT basic).",
+            json!({"host": s}), json!(["host"])),
+        tool_obj_full("whois_lookup", "WHOIS lookup for a domain/IP (port 43, one referral hop).",
+            json!({"target": s}), json!(["target"])),
+        tool_obj_full("ssl_cert_info", "TLS certificate summary via openssl s_client.",
+            json!({"host": s}), json!(["host"])),
+        tool_obj_full("video_probe", "ffprobe a media file (JSON format/streams).",
+            json!({"path": s, "input": s}), json!(["path"])),
+        tool_obj_full("video_thumbnail", "Extract a thumbnail frame with ffmpeg. Admin only.",
+            json!({"path": s, "input": s, "output": s, "at_sec": {"type": "number"}}), json!(["output"])),
+        tool_obj_full("media_convert", "Convert media with ffmpeg (extra_args passthrough). Admin only.",
+            json!({"path": s, "input": s, "output": s, "extra_args": {"type": "array", "items": s}, "timeout_sec": i}), json!(["output"])),
+        tool_obj_full("telegram_send", "Send a Telegram message via bot token in config (confirm:true required).",
+            json!({"message": s, "text": s, "parse_mode": s, "confirm": b}), json!(["message"])),
+        tool_obj_full("mastodon_post", "Post to Mastodon via configured instance+token (confirm:true required).",
+            json!({"message": s, "text": s, "visibility": s, "confirm": b}), json!(["message"])),
+        tool_obj_full("agent_run", "Run an allowlisted agent CLI (claude/codex templates or argv with {prompt}). Admin only.",
+            json!({"program": s, "prompt": s, "argv": {"type": "array", "items": s}, "path": s, "timeout_sec": i}), json!(["program", "prompt"])),
         tool_obj("chrome_snapshot", "Browser control - unavailable on Android/Termux host in bridge v3."),
         tool_obj("mac_see", "macOS desktop control - unavailable on Android/Termux host in bridge v3."),
     ]
@@ -1926,6 +2564,11 @@ WORKING PATTERNS THAT MATTER
 - Prefer native tools over bash for file ops (read_file/write_file/edit_file/search_files).
 - Native coding workflow: glob_files to find files, git_status/git_diff before editing,
   apply_patch for unified diffs, todo_write/todo_read to track multi-step work.
+  Before unfamiliar work, skills_list + skill_read. Web/OSINT/media/social connectors
+  (web_fetch, dns_lookup, whois_lookup, ssl_cert_info, video_*/media_convert,
+  telegram_send/mastodon_post with confirm:true, agent_run for allowlisted agent CLIs)
+  report honest not-configured/unavailable states — never invent results.
+  catalog_search finds tools outside a reduced MCP profile (GET /tools?profile=core).
 
 SAFETY — HARD RULES (the bridge enforces several; never try to circumvent them)
 - No su / sudo / root / reboot / fastboot. No writes to /system, /vendor, /proc, /sys, /dev.
@@ -2030,7 +2673,15 @@ fn handle(mut req: Request) {
     match (method.as_str(), route.as_str()) {
         ("GET", "/") => respond_json(req, 200, &json!({"ok": true, "name": "arena-bridge-rust",
             "version": VERSION, "endpoints": ["/health", "/tools", "/prompt", "/config", "/call", "/exec", "/files", "/mcp"]})),
-        ("GET", "/tools") => respond_json(req, 200, &json!({"version": VERSION, "tools": catalog()})),
+        ("GET", "/tools") => {
+            let qs = parse_query(&query);
+            let profile = qs.get("profile").cloned().unwrap_or_default();
+            let groups: Vec<String> = qs.get("groups")
+                .map(|g| g.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default();
+            respond_json(req, 200, &json!({"version": VERSION, "profile": profile,
+                                            "tools": catalog_filtered(&profile, &groups)}))
+        }
         ("GET", "/prompt") => {
             let resp = Response::from_string(prompt_text())
                 .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]).unwrap());
@@ -2122,7 +2773,14 @@ fn handle(mut req: Request) {
                 Ok(v) => v, Err(e) => return respond_err(req, 400, &format!("invalid JSON: {}", e)),
             };
             match route2.as_str() {
-                "/mcp" => handle_mcp(req, parsed, &scope),
+                "/mcp" => {
+                    let qs = parse_query(&query);
+                    let profile = qs.get("profile").cloned().unwrap_or_default();
+                    let groups: Vec<String> = qs.get("groups")
+                        .map(|g| g.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                        .unwrap_or_default();
+                    handle_mcp(req, parsed, &scope, &profile, &groups)
+                }
                 "/exec" => {
                     if scope != "admin" { return respond_err(req, 403, "exec requires admin scope"); }
                     match t_bash(&parsed) {
@@ -2208,7 +2866,7 @@ fn respond_file(req: Request, path: &Path) {
     let resp = Response::new(StatusCode(status), headers, Box::new(slice) as Box<dyn Read + Send>, Some(length as usize), None);
     let _ = req.respond(resp);
 }
-fn handle_mcp(req: Request, body: Value, scope: &str) {
+fn handle_mcp(req: Request, body: Value, scope: &str, profile: &str, groups: &[String]) {
     let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mid = body.get("id").cloned().unwrap_or(Value::Null);
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -2231,7 +2889,13 @@ fn handle_mcp(req: Request, body: Value, scope: &str) {
         "resources/list" => reply(req, json!({"resources": []})),
         "resources/templates/list" => reply(req, json!({"resourceTemplates": []})),
         "logging/setLevel" => reply(req, json!({})),
-        "tools/list" => reply(req, json!({"tools": catalog()})),
+        "tools/list" => {
+            let p2 = params.get("profile").and_then(|v| v.as_str()).unwrap_or(profile);
+            let g2: Vec<String> = params.get("groups").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_else(|| groups.to_vec());
+            reply(req, json!({"tools": catalog_filtered(p2, &g2)}))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

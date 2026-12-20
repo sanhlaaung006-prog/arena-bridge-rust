@@ -46,10 +46,17 @@ def main():
     with open(f"{pdir}/echo.json", "w") as f:
         json.dump({"name": "echo_test", "description": "test plugin",
                    "command": ["python3", "echo.py"], "scope": "read", "timeout_sec": 10}, f)
+    # skill fixture (SKILL.md instruction pack) for v3.2 skill tests
+    sdir = f"{ROOT}/skills/demo"
+    os.makedirs(sdir, exist_ok=True)
+    with open(f"{sdir}/SKILL.md", "w") as f:
+        f.write("---\nname: demo-skill\ndescription: Demo skill for tests\n---\n"
+                "# Demo\nInstruction: do the demo thing.\n")
     cfg = {"host": "127.0.0.1", "port": 8798,
            "token_sha256": sha(ADMIN), "readonly_token_sha256": sha(RO),
            "allowed_write_roots": [ROOT], "rate_limit_per_min": 100000,
-           "plugins_enabled": True, "plugins_dir": pdir}
+           "plugins_enabled": True, "plugins_dir": pdir,
+           "skills_enabled": True, "skills_dir": f"{ROOT}/skills"}
     with open(f"{ROOT}/config.json", "w") as f: json.dump(cfg, f)
     # hash-token CLI
     out = subprocess.run([BIN, "--hash-token", "abc"], capture_output=True, text=True)
@@ -142,6 +149,38 @@ def main():
         check("apply_patch", s == 200 and "TWO" in patched, f"{s} {json.dumps(r)[:150]}")
         s, r = call("read_file", {"path": f"{ROOT}/a.txt", "limit": 2}, RO)
         check("read_file numbered_content", s == 200 and "1|" in r.get("result", {}).get("numbered_content", ""), json.dumps(r)[:150])
+        # --- v3.2: skills, catalog profiles, connectors ---
+        s, r = call("skills_list", {}, RO)
+        check("skills_list", s == 200 and any(x.get("name") == "demo-skill" for x in r.get("result", {}).get("skills", [])),
+              json.dumps(r)[:150])
+        s, r = call("skill_read", {"name": "demo-skill"}, RO)
+        check("skill_read", s == 200 and "do the demo thing" in r.get("result", {}).get("content", ""), json.dumps(r)[:150])
+        s, r = call("catalog_search", {"query": "git_status"}, RO)
+        check("catalog_search", s == 200 and any(x.get("name") == "git_status" for x in r.get("result", {}).get("tools", [])),
+              json.dumps(r)[:150])
+        s, b, _ = req("GET", "/tools?profile=core", RO); tj2 = json.loads(b) if b else {}
+        cnames = [t.get("name") for t in tj2.get("tools", [])] if isinstance(tj2, dict) else []
+        check("tools profile=core slim", s == 200 and 0 < len(cnames) <= 45 and "catalog_search" in cnames
+              and "telegram_send" not in cnames, f"{s} n={len(cnames)}")
+        s, b, _ = req("POST", "/mcp?profile=core", RO, {"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+        mtools = json.loads(b).get("result", {}).get("tools", []) if b else []
+        check("MCP profile=core slim", s == 200 and 0 < len(mtools) <= 45, f"{s} n={len(mtools)}")
+        s, r = call("dns_lookup", {"host": "localhost"}, RO)
+        check("dns_lookup localhost", s == 200 and "127.0.0.1" in r.get("result", {}).get("addresses", []), json.dumps(r)[:150])
+        s, r = call("web_fetch", {"url": "http://127.0.0.1:8798/health"}, RO)
+        check("web_fetch local health", s == 200 and r.get("result", {}).get("http_status") == 200, json.dumps(r)[:150])
+        s, r = call("video_probe", {"path": f"{ROOT}/a.txt"}, RO)
+        check("video_probe honest (501 or structured)", s in (200, 501), f"{s} {json.dumps(r)[:120]}")
+        s, r = call("telegram_send", {}, ADMIN)
+        check("telegram_send unconfigured honest", s == 200 and r.get("result", {}).get("configured") is False, json.dumps(r)[:150])
+        s, r = call("mastodon_post", {"message": "x", "confirm": True}, ADMIN)
+        check("mastodon_post unconfigured honest", s == 200 and r.get("result", {}).get("configured") is False, json.dumps(r)[:150])
+        s, r = call("agent_run", {"program": "claude", "prompt": "hi"}, ADMIN)
+        check("agent_run allowlist 403", s == 403, f"{s} {json.dumps(r)[:150]}")
+        s, r = call("config_get", {}, RO)
+        eff = r.get("result", {}).get("effective", {})
+        check("config_get v3.2 fields", s == 200 and eff.get("skills_dir", "").endswith("/skills")
+              and eff.get("agent_commands") == [] and eff.get("telegram_configured") is False, json.dumps(r)[:200])
         s, r = call("plugins_list", {}, RO)
         check("plugins_list", s == 200 and any(p.get("name") == "echo_test" for p in r.get("result", {}).get("plugins", [])),
               json.dumps(r)[:150])

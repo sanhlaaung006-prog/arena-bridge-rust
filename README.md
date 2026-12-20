@@ -12,7 +12,7 @@ No runtime dependencies: one static-ish binary, ~1–2 MB.
 
 ## Features
 
-- **82 built-in tools plus plugins** (`GET /tools` is the source of truth) plus **plugins**
+- **96 built-in tools** (`GET /tools` is the source of truth) plus **plugins**
 - **Plugins**: drop a JSON manifest + command into the plugins dir and it
   becomes a live tool — [`docs/PLUGINS.md`](docs/PLUGINS.md)
 - **Agent prompt endpoint**: `GET /prompt` returns a complete briefing an
@@ -160,7 +160,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 
 ```bash
 cargo build --release
-python3 test_sandbox.py   # 54-check integration suite (boots its own instance)
+python3 test_sandbox.py   # 75-check integration suite (boots its own instance)
 ```
 
 CI builds and runs the same suite on every push/PR.
