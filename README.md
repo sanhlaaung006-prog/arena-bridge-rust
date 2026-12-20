@@ -8,7 +8,7 @@
 
 Think of it like this: the agent (the robot) is in another room. The bridge is a door between the robot and your device. The door has a lock (a secret token), rules about what the robot may touch, and a notebook that records everything it does.
 
-Current version: **3.2.0-rust.1** · 96 built-in tools · one small file · runs on a phone using about 4 MB of memory.
+Current version: **3.3.0-rust.1** · 102 built-in tools · one small file · runs on a phone using about 4 MB of memory.
 
 ## The 30-second version
 
@@ -31,7 +31,7 @@ That's the whole idea. Everything below is details, there when you need them.
 - 🔌 **Plugins & connectors** — your own extra tools; Telegram/Mastodon posting if *you* set it up; an approved helper-agent runner. All off until you turn them on ([docs/CONNECTORS.md](docs/CONNECTORS.md), [docs/PLUGINS.md](docs/PLUGINS.md))
 - 🩺 **Health checks** — `doctor`, processes, ports, disk space: see exactly what the device is doing
 
-Plus: settings the agent can change for you in plain words, and a complete manual the agent can read itself at `GET /prompt`. The full tool list is always at `GET /tools` (96 built-ins + your plugins).
+Plus: settings the agent can change for you in plain words, and a complete manual the agent can read itself at `GET /prompt`. The full tool list is always at `GET /tools` (102 built-ins + your plugins).
 
 ## Try asking your agent
 
@@ -60,7 +60,7 @@ What happens, step by step:
 2. Downloads and builds the bridge (first time takes a few minutes).
 3. Creates your config and **both tokens** (admin + read-only) for you.
 4. Starts the bridge and a private tunnel — you get a web address like `https://something.trycloudflare.com`.
-5. Checks itself (96 tools? version?) and prints the **guide block**.
+5. Checks itself (102 tools? version?) and prints the **guide block**.
 
 Then paste the guide block to your agent (step 3 of the 30-second version) and talk normally from there.
 

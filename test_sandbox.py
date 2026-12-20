@@ -52,6 +52,7 @@ def main():
     with open(f"{sdir}/SKILL.md", "w") as f:
         f.write("---\nname: demo-skill\ndescription: Demo skill for tests\n---\n"
                 "# Demo\nInstruction: do the demo thing.\n")
+    os.environ["ZZ_TEST_TOKEN"] = "should-not-leak"
     cfg = {"host": "127.0.0.1", "port": 8798,
            "token_sha256": sha(ADMIN), "readonly_token_sha256": sha(RO),
            "allowed_write_roots": [ROOT], "rate_limit_per_min": 100000,
@@ -245,9 +246,86 @@ def main():
         s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 3, "method": "prompts/list"})
         check("MCP prompts/list empty", s == 200 and '"prompts":[]' in b, f"{s} {b[:120]}")
         s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
-        check("MCP resources/list empty", s == 200 and '"resources":[]' in b, f"{s} {b[:120]}")
+        check("MCP resources/list populated", s == 200 and "arena-bridge://prompt" in b and "arena-bridge://config" in b, f"{s} {b[:120]}")
         s, b, _ = req("GET", "/mcp", ADMIN)
         check("MCP GET 405 post-only", s == 405, f"{s} {b[:100]}")
+        # --- v3.3: new tools, web_fetch methods, MCP resources/annotations ---
+        s, r = call("file_read_range", {"path": f"{ROOT}/a.txt", "offset": 0, "max_bytes": 5}, RO)
+        rr = r.get("result", {})
+        check("file_read_range first page", s == 200 and rr.get("content") == "hello" and rr.get("eof") is False, json.dumps(r)[:150])
+        s, r = call("file_read_range", {"path": f"{ROOT}/a.txt", "offset": rr.get("next_offset", 0)}, RO)
+        check("file_read_range page2 eof", s == 200 and r.get("result", {}).get("eof") is True, json.dumps(r)[:150])
+        s, r = call("file_read_range", {"path": f"{ROOT}/a.txt", "offset": 99999}, RO)
+        check("file_read_range past eof", s == 200 and r.get("result", {}).get("bytes_read") == 0, json.dumps(r)[:150])
+        jq = json.dumps({"a": {"b": [10, 20, {"c": 42}]}, "x": 1})
+        s, r = call("json_query", {"text": jq, "query": "a.b[1]"}, RO)
+        check("json_query text", s == 200 and r.get("result", {}).get("value") == 20, json.dumps(r)[:150])
+        s, r = call("json_query", {"text": jq, "query": "a.b[2].c"}, RO)
+        check("json_query nested", s == 200 and r.get("result", {}).get("value") == 42, json.dumps(r)[:150])
+        s, r = call("json_query", {"text": jq, "query": "a.zzz"}, RO)
+        check("json_query missing", s == 200 and r.get("result", {}).get("found") is False, json.dumps(r)[:150])
+        s, r = call("json_query", {"text": "{bad json", "query": "a"}, RO)
+        check("json_query invalid json 400", s == 400, f"{s} {json.dumps(r)[:120]}")
+        with open(f"{ROOT}/data.json", "w") as f: f.write(jq)
+        s, r = call("json_query", {"path": f"{ROOT}/data.json", "query": "x"}, RO)
+        check("json_query file", s == 200 and r.get("result", {}).get("value") == 1, json.dumps(r)[:150])
+        with open(f"{ROOT}/d1.txt", "w") as f: f.write("one\ntwo\nthree\n")
+        with open(f"{ROOT}/d2.txt", "w") as f: f.write("one\nTWO\nthree\nfour\n")
+        s, r = call("diff_files", {"path_a": f"{ROOT}/d1.txt", "path_b": f"{ROOT}/d2.txt"}, RO)
+        dd = r.get("result", {})
+        check("diff_files", s == 200 and dd.get("changed") is True and "- two" in dd.get("diff", "") and "+ TWO" in dd.get("diff", "") and "+ four" in dd.get("diff", ""), json.dumps(r)[:200])
+        s, r = call("diff_files", {"path_a": f"{ROOT}/d1.txt", "path_b": f"{ROOT}/d1.txt"}, RO)
+        check("diff_files identical", s == 200 and r.get("result", {}).get("changed") is False, json.dumps(r)[:150])
+        s, r = call("env_list", {}, RO)
+        res = r.get("result", {})
+        check("env_list redacts secrets", s == 200 and res.get("vars", {}).get("ZZ_TEST_TOKEN") == "***" and "should-not-leak" not in json.dumps(r), json.dumps(r)[:150])
+        subprocess.run(["git", "init", "-q", ROOT], capture_output=True)
+        subprocess.run(["git", "-C", ROOT, "config", "user.email", "t@t.t"], capture_output=True)
+        subprocess.run(["git", "-C", ROOT, "config", "user.name", "t"], capture_output=True)
+        subprocess.run(["git", "-C", ROOT, "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", ROOT, "commit", "-qm", "initcommit"], capture_output=True)
+        s, r = call("git_show", {"path": ROOT}, RO)
+        check("git_show commit", s == 200 and r.get("result", {}).get("ok") is True and "initcommit" in r.get("result", {}).get("output", ""), json.dumps(r)[:200])
+        s, r = call("git_show", {"path": ROOT, "rev": "--upload-pack=touch pwned"}, ADMIN)
+        check("git_show rev injection 400", s == 400 and not os.path.exists(f"{ROOT}/pwned"), f"{s} {json.dumps(r)[:120]}")
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        captured = {}
+        class EchoH(BaseHTTPRequestHandler):
+            def _h(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                captured["method"] = self.command
+                captured["body"] = body.decode(errors="replace")
+                captured["x-test"] = self.headers.get("X-Test")
+                payload = b"echo-ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD": self.wfile.write(payload)
+            do_GET = _h; do_POST = _h; do_HEAD = _h
+            def log_message(self, *a): pass
+        srv = HTTPServer(("127.0.0.1", 0), EchoH)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        eport = srv.server_address[1]
+        s, r = call("web_fetch", {"url": f"http://127.0.0.1:{eport}/x", "method": "POST", "body": "ping-body", "headers": {"X-Test": "yes"}}, RO)
+        check("web_fetch POST", s == 200 and captured.get("method") == "POST" and captured.get("body") == "ping-body" and captured.get("x-test") == "yes" and r.get("result", {}).get("method") == "POST" and r.get("result", {}).get("http_status") == 200, json.dumps(r)[:200] + str(captured))
+        srv.shutdown()
+        s, r = call("device_screenshot", {"output": f"{ROOT}/shot.png"}, ADMIN)
+        check("device_screenshot honest", s in (200, 501) and (s == 501 or r.get("result", {}).get("ok") is False or bool(r.get("result", {}).get("path"))), f"{s} {json.dumps(r)[:150]}")
+        s, r = call("device_screenshot", {}, RO)
+        check("device_screenshot readonly 403", s == 403, f"{s}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "arena-bridge://catalogue"}})
+        check("MCP resources/read catalogue", s == 200 and "catalogue" in b and "count" in b and "read_file" in b, f"{s} {b[:150]}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "arena-bridge://config"}})
+        check("MCP resources/read config", s == 200 and "effective" in b, f"{s} {b[:150]}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "nope://x"}})
+        check("MCP resources/read unknown -32602", s == 200 and "-32602" in b, f"{s} {b[:150]}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 8, "method": "tools/list"})
+        mt = json.loads(b).get("result", {}).get("tools", []) if b else []
+        ann = {x.get("name"): x.get("annotations", {}) for x in mt}
+        check("MCP annotations", s == 200 and ann.get("read_file", {}).get("readOnlyHint") is True and ann.get("delete_path", {}).get("destructiveHint") is True and ann.get("bash", {}).get("openWorldHint") is True, json.dumps(ann.get("bash"))[:150])
         # pidfile
         check("pidfile written", os.path.exists(f"{ROOT}/bridge.pid"))
         # audit: tokens must not appear

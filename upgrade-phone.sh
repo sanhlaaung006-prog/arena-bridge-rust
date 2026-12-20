@@ -1,5 +1,5 @@
 #!/bin/bash
-# Arena Bridge — upgrade THIS device (Android/Termux) to v3.2.0-rust.1
+# Arena Bridge — upgrade THIS device (Android/Termux) to v3.3.0-rust.1
 #
 # Recommended on the phone (the install dir may be a synced copy, not a
 # git checkout — a fresh clone anywhere works):
@@ -7,7 +7,7 @@
 #   cd ~/bridge-32 && bash upgrade-phone.sh
 #
 # What it does:
-#   1. builds v3.2.0 in this checkout (retries without LTO on low-memory phones)
+#   1. builds v3.3.0 in this checkout (retries without LTO on low-memory phones)
 #   2. backs up the currently installed binary
 #      (~/.arena-bridge-rust/target/release/arena-bridge-rust.bak-<timestamp>)
 #   3. self-tests the new binary on spare port 8799 (version check)
@@ -23,7 +23,7 @@
 set -u
 cd "$(cd "$(dirname "$0")" && pwd)" || exit 1
 
-EXPECTED="3.2.0-rust.1"
+EXPECTED="3.3.0-rust.1"
 CFG="${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}"
 V2="$(dirname "$CFG")"
 INSTALL_DIR="${BRIDGE_INSTALL_DIR:-$HOME/.arena-bridge-rust}"
@@ -53,9 +53,9 @@ fi
 
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 echo "    source version: $VER"
-[ "$VER" = "3.2.0" ] || fail "source is not v3.2.0 (found '$VER') — clone the repo fresh (see header) and retry"
+[ "$VER" = "3.3.0" ] || fail "source is not v3.3.0 (found '$VER') — clone the repo fresh (see header) and retry"
 
-step "Building v3.2.0 (can take a few minutes on a phone)"
+step "Building v3.3.0 (can take a few minutes on a phone)"
 if ! cargo build --release; then
   echo "    normal build failed — retrying without LTO (low-memory mode)"
   CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release \
@@ -131,13 +131,13 @@ req = urllib.request.Request("http://127.0.0.1:8788/tools",
 print(len(json.load(urllib.request.urlopen(req, timeout=15))["tools"]))
 PY
 )"
-echo "    tools visible: $COUNT (expect 96 built-ins + any plugins)"
+echo "    tools visible: $COUNT (expect 102 built-ins + any plugins)"
 case "$COUNT" in
   ''|*[!0-9]*) rollback; fail "could not count tools after upgrade — rolled back" ;;
 esac
 if [ "$COUNT" -lt 96 ]; then
   rollback
-  fail "only $COUNT tools visible (expected >= 96) — rolled back"
+  fail "only $COUNT tools visible (expected >= 102) — rolled back"
 fi
 
 step "Installing example skills (existing ones are kept)"

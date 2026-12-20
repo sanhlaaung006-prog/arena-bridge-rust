@@ -14,11 +14,17 @@ the same tool dispatcher with the same scopes and safety rules.
 |---|---|
 | `initialize` | protocolVersion, serverInfo, and `instructions` = the full agent prompt (`GET /prompt`) |
 | `ping` | `{}` |
-| `tools/list` | tools with input schemas — the selection depends on the profile/groups requested (see below); default is the full catalogue (96 built-ins in v3.2 plus plugins) |
+| `tools/list` | tools with input schemas — the selection depends on the profile/groups requested (see below); default is the full catalogue (102 built-ins in v3.3 plus plugins) |
 | `tools/call` | runs the tool (scopes enforced); result as MCP text content. Tools outside the advertised selection can still be called |
-| `prompts/list`, `resources/list`, `resources/templates/list` | empty lists (tools-only server) |
+| `resources/list` + `resources/read` | three resources: `arena-bridge://prompt`, `arena-bridge://config` (redacted), `arena-bridge://catalogue` |
+| `prompts/list`, `resources/templates/list` | empty lists |
 | `logging/setLevel` | accepted |
 | `notifications/*` | accepted, HTTP 202 |
+
+Every `tools/list` entry also carries MCP `annotations` derived from the tool's scope —
+`readOnlyHint` + `idempotentHint` for read tools, `destructiveHint` for `delete_path`,
+`openWorldHint` for tools that reach the outside world (bash, adb, web_fetch, social sends).
+Clients can use these to auto-approve safe calls and prompt on risky ones.
 
 ## Catalogue profiles (`profile` / `groups`)
 
@@ -42,8 +48,8 @@ POST /mcp   {"jsonrpc":"2.0","id":1,"method":"tools/list",
   git/patch, todos, skills, `web_fetch`/`dns_lookup`, basic media,
   `config_get`, `plugins_list`, and `catalog_search`.
 - **`groups=…`** — comma-separated group names. Built-in group sizes:
-  `files-diagnostics` (28), `exec` (6), `code` (5), `agent` (9),
-  `connectors` (11), `desktop-stubs` (37 — the `chrome_*`/`mac_*` stubs).
+  `files-diagnostics` (30), `exec` (6), `code` (7), `agent` (10),
+  `connectors` (12), `desktop-stubs` (37 — the `chrome_*`/`mac_*` stubs).
 - **`catalog_search` tool** — included in `core`; lists groups with
   counts and finds tools by name/description, so a profile-limited model
   can discover the tools outside its selection and call them anyway.
@@ -112,6 +118,8 @@ client. Agent-native capabilities implemented in the bridge itself:
 - `todo_write` / `todo_read` (persisted multi-step task lists)
 - `skills_list` / `skill_read` (operator-installed `SKILL.md` packs)
 - `catalog_search` (discover tools/groups from inside a capped session)
+- `file_read_range` (byte-range paging through huge files), `json_query` (dotted paths in JSON), `diff_files` (line diff)
+- `env_list` (redacted environment), `git_show`, `device_screenshot` (Termux:API screenshot when installed)
 - numbered `read_file` output, `search_files`, background `start_process`
 - connectors: `web_fetch`, `dns_lookup`, `whois_lookup`, `ssl_cert_info`,
   `video_probe`/`video_thumbnail`/`media_convert`, `telegram_send`,

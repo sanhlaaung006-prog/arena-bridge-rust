@@ -19,7 +19,7 @@ URL="$(cat "$V2/public-url.txt" 2>/dev/null || true)"
 [ -n "$URL" ] || URL="http://127.0.0.1:8788"
 HEALTH="$(curl -s -m 5 http://127.0.0.1:8788/health 2>/dev/null || true)"
 VER="$(printf '%s' "$HEALTH" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-[ -n "$VER" ] || VER="3.2.0-rust.1"
+[ -n "$VER" ] || VER="3.3.0-rust.1"
 [ -n "$TOKEN" ] || TOKEN="<token.txt not found — use the admin token you set in config.json>"
 
 GUIDE_FILE="$V2/AGENT-GUIDE.txt"
@@ -31,7 +31,7 @@ ARENA BRIDGE $VER — YOUR PHONE BRIDGE IS RUNNING
 What this is: Arena Bridge lets your AI agent work on THIS phone
 (files, shell commands, git, media making, web fetching, skills,
 phone hardware via ADB) through the private address below.
-96 tools are ready. Full manual: GET /prompt on the bridge.
+102 tools are ready. Full manual: GET /prompt on the bridge.
 
 >>> COPY FROM HERE — paste the whole block to your agent >>>
 ----- BEGIN ARENA BRIDGE CONNECTION -----

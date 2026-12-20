@@ -19,7 +19,7 @@ set -u
 
 REPO_URL="https://github.com/sanhlaaung006-prog/arena-bridge-rust.git"
 REPO_TARBALL="https://github.com/sanhlaaung006-prog/arena-bridge-rust/archive/refs/heads/main.tar.gz"
-EXPECTED="3.2.0-rust.1"
+EXPECTED="3.3.0-rust.1"
 CFG="${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}"
 V2="$(dirname "$CFG")"
 INSTALL_DIR="${BRIDGE_INSTALL_DIR:-$HOME/.arena-bridge-rust}"
@@ -60,7 +60,7 @@ fi
 [ -f "$SRC/Cargo.toml" ] || fail "source not found in $SRC"
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 echo "    source version: $VER"
-[ "$VER" = "3.2.0" ] || fail "source is not v3.2.0 (found '$VER') — aborting, nothing changed"
+[ "$VER" = "3.3.0" ] || fail "source is not v3.3.0 (found '$VER') — aborting, nothing changed"
 
 # ------------------------------------------------------------ dependencies
 step "Checking tools (git, rust/cargo, curl, python3, cloudflared)"
@@ -199,7 +199,7 @@ PY
     *)
       if [ "$COUNT" -lt 96 ]; then
         if [ -n "$BAK" ]; then rollback; fi
-        fail "only $COUNT tools visible (expected >= 96)"
+        fail "only $COUNT tools visible (expected >= 102)"
       fi
       ;;
   esac

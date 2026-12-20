@@ -35,7 +35,7 @@ Phone one-liner:
 >
 > I built Arena Bridge (Rust): run one command on your phone/PC, paste
 > one block to your agent, and it works on YOUR device — files, shell,
-> git, video, skills. 96 tools, ~4 MB RAM, MCP-ready.
+> git, video, skills. 102 tools, ~4 MB RAM, MCP-ready.
 >
 > Free & open source (MIT): https://github.com/sanhlaaung006-prog/arena-bridge-rust
 >
@@ -49,7 +49,7 @@ Phone one-liner:
 Hi all — I built this because my AI agent kept living in a cloud sandbox
 while my actual files sat on my phone. Arena Bridge is a small Rust
 program (single binary, ~4 MB RAM) that runs on the phone and exposes
-96 tools an agent can call: files, shell/background jobs, git/patch,
+102 tools an agent can call: files, shell/background jobs, git/patch,
 media (ffmpeg), web/OSINT lookups, skills, plugins, plus an MCP server
 for MCP-capable hosts.
 
@@ -80,7 +80,7 @@ Writes are confined to folders I allow, deletions go to a reversible
 trash, everything is audit-logged with secrets redacted, and it binds
 localhost behind a tunnel I control.
 
-96 tools out of the box (files, shell, processes, git, media, web,
+102 tools out of the box (files, shell, processes, git, media, web,
 diagnostics), JSON-manifest plugins for your own scripts, SKILL.md
 instruction packs, and MCP with catalogue profiles for clients that
 cap how many tools the model can see.
@@ -119,7 +119,7 @@ Happy to answer questions — repo: https://github.com/sanhlaaung006-prog/arena-
 > hey /g/ — built a little thing for controlling your phone with an AI
 > agent. it's a rust binary, runs in termux, one command install. you
 > paste a block (url + token + how-to) into the agent and then it can
-> read/write files, run commands, do git, ffmpeg, whatever — 96 tools.
+> read/write files, run commands, do git, ffmpeg, whatever — 102 tools.
 > tokens stay on the phone, there's a read-only mode, deletes go to
 > trash. mit license. repo if anyone wants it:
 > https://github.com/sanhlaaung006-prog/arena-bridge-rust

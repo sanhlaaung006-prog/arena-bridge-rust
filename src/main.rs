@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-const VERSION: &str = "3.2.0-rust.1";
+const VERSION: &str = "3.3.0-rust.1";
 const SYSTEM_PREFIXES: [&str; 6] = ["/system", "/vendor", "/proc", "/sys", "/dev", "/product"];
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -25,6 +25,8 @@ static PROCS: OnceLock<Mutex<HashMap<String, ProcSession>>> = OnceLock::new();
 static RATE: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 static PLUGINS: OnceLock<Mutex<Vec<Plugin>>> = OnceLock::new();
 static PLUGIN_ERRORS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static CATALOG_CACHE: OnceLock<Mutex<(u64, std::sync::Arc<Vec<Value>>)>> = OnceLock::new();
+static CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Config {
@@ -1249,7 +1251,7 @@ fn t_plugins_list(_args: &Value) -> TResult<Value> {
     Ok(json!({"enabled": cfg().plugins_enabled, "dir": cfg().plugins_dir.display().to_string(),
               "plugins": list, "count": list.len(), "errors": errs}))
 }
-fn t_plugin_reload(_args: &Value) -> TResult<Value> { Ok(load_plugins()) }
+fn t_plugin_reload(_args: &Value) -> TResult<Value> { let r = load_plugins(); CATALOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(r) }
 
 // ---------------- settings (config_get / config_set / doctor) ----------------
 const CONFIG_MUTABLE_KEYS: &[&str] = &[
@@ -1291,7 +1293,7 @@ fn t_config_get(_args: &Value) -> TResult<Value> {
             "mastodon_configured": !c.mastodon_instance.is_empty() && !c.mastodon_access_token.is_empty(),
             "admin_token_configured": !c.admin_hashes.is_empty(),
             "readonly_token_configured": c.readonly_hash.is_some(),
-            "tools_count": catalog().len(),
+            "tools_count": catalog_snapshot().len(),
         },
         "file_redacted": redact(&c.raw, ""),
         "note": "Token hashes are redacted and never returned. Changes via config_set are written to the config file and apply on restart (plugins reload live via plugin_reload).",
@@ -1756,27 +1758,38 @@ fn tool_name_of(t: &Value) -> String {
     t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 fn tool_group(name: &str) -> &'static str {
-    if name.starts_with("git_") || name == "apply_patch" || name == "glob_files" { return "code"; }
+    if name.starts_with("git_") || name == "apply_patch" || name == "glob_files" || name == "diff_files" { return "code"; }
     if ["bash", "start_process", "read_process_output", "write_process", "kill_process",
         "list_processes", "exec"].contains(&name) { return "exec"; }
     if ["telegram_send", "mastodon_post", "web_fetch", "open_url", "dns_lookup",
         "whois_lookup", "ssl_cert_info", "video_probe", "video_thumbnail",
-        "media_convert", "agent_run"].contains(&name) { return "connectors"; }
+        "media_convert", "agent_run", "device_screenshot"].contains(&name) { return "connectors"; }
     if ["config_get", "config_set", "plugins_list", "plugin_reload", "skills_list",
-        "skill_read", "todo_read", "todo_write", "catalog_search"].contains(&name) { return "agent"; }
+        "skill_read", "todo_read", "todo_write", "catalog_search", "json_query"].contains(&name) { return "agent"; }
     if name.starts_with("chrome_") || name.starts_with("mac_") { return "desktop-stubs"; }
     "files-diagnostics"
 }
 fn catalog_filtered(profile: &str, groups: &[String]) -> Vec<Value> {
-    let all = catalog();
+    let all = catalog_snapshot();
     if profile == "core" {
-        return all.into_iter().filter(|t| CORE_TOOL_NAMES.contains(&tool_name_of(t).as_str())).collect();
+        return all.iter().filter(|t| CORE_TOOL_NAMES.contains(&tool_name_of(t).as_str())).cloned().collect();
     }
     if !groups.is_empty() {
-        return all.into_iter().filter(|t| groups.iter().any(|g| g == tool_group(&tool_name_of(t)))).collect();
+        return all.iter().filter(|t| groups.iter().any(|g| g == tool_group(&tool_name_of(t)))).cloned().collect();
     }
-    all
+    all.as_ref().clone()
 }
+fn catalog_snapshot() -> std::sync::Arc<Vec<Value>> {
+    let cache = CATALOG_CACHE.get_or_init(|| Mutex::new((u64::MAX, std::sync::Arc::new(Vec::new()))));
+    let epoch = CATALOG_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != epoch {
+        let built = build_catalog();
+        *guard = (epoch, std::sync::Arc::new(built));
+    }
+    guard.1.clone()
+}
+fn catalog() -> Vec<Value> { catalog_snapshot().as_ref().clone() }
 fn t_catalog_search(args: &Value) -> TResult<Value> {
     let q = arg_str(args, "query").unwrap_or("").to_lowercase();
     let group = arg_str(args, "group").unwrap_or("").to_lowercase();
@@ -1958,10 +1971,45 @@ fn t_web_fetch(args: &Value) -> TResult<Value> {
     let timeout = arg_u64(args, "timeout_sec", 30).clamp(1, 120);
     let max_bytes = arg_u64(args, "max_bytes", 1_000_000).clamp(1000, 5_000_000) as usize;
     let headers_only = args.get("headers_only").and_then(|v| v.as_bool()).unwrap_or(false);
+    let method_raw = arg_str(args, "method").unwrap_or("GET");
+    let method = method_raw.trim().to_ascii_uppercase();
+    if !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
+        return err(400, format!("unsupported method: {}", method_raw));
+    }
+    if headers_only && method != "GET" && method != "HEAD" {
+        return err(400, "headers_only conflicts with method (use GET/HEAD)");
+    }
+    let body_arg = args.get("body").and_then(|v| v.as_str()).map(|s| s.to_string());
+    if body_arg.as_ref().map(|b| b.len()).unwrap_or(0) > 100_000 {
+        return err(413, "body too large for web_fetch (max 100000 chars)");
+    }
+    if headers_only && body_arg.is_some() { return err(400, "headers_only cannot be combined with body"); }
+    let mut extra_headers: Vec<String> = Vec::new();
+    if let Some(hobj) = args.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in hobj {
+            let val = v.as_str().unwrap_or("");
+            if k.is_empty() || k.contains(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')) || val.contains(['\r', '\n']) {
+                return err(400, format!("invalid header: {}", k));
+            }
+            extra_headers.push(format!("{}: {}", k, val));
+        }
+    }
+    let mut body_file: Option<PathBuf> = None;
+    if let Some(bd) = &body_arg {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bf = cfg_dir().join(format!(".webfetch-body-{}-{}.tmp", std::process::id(), n));
+        fs::write(&bf, bd).map_err(|e| ApiError::new(500, e.to_string()))?;
+        set_mode_600(&bf);
+        body_file = Some(bf);
+    }
     if let Some(curl) = which("curl") {
         let mut argv: Vec<String> = vec![curl, "-sS".into(), "-L".into(), "--max-redirs".into(), "5".into(),
-            "--max-time".into(), timeout.to_string(), "-A".into(), "arena-bridge/3.2".into(),
+            "--max-time".into(), timeout.to_string(), "-A".into(), format!("arena-bridge/{}", VERSION),
             "--max-filesize".into(), max_bytes.to_string()];
+        if !headers_only && method != "GET" { argv.push("-X".into()); argv.push(method.clone()); }
+        if let Some(bf) = &body_file { argv.push("--data-binary".into()); argv.push(format!("@{}", bf.display())); }
+        for h in &extra_headers { argv.push("-H".into()); argv.push(h.clone()); }
         if headers_only {
             argv.push("-I".into());
         } else {
@@ -1985,8 +2033,9 @@ fn t_web_fetch(args: &Value) -> TResult<Value> {
             text = text[..idx].to_string();
         }
         let (body, trunc) = cap_text(&text, max_bytes);
+        if let Some(bf) = &body_file { let _ = fs::remove_file(bf); }
         return Ok(json!({"ok": cap.code == Some(0), "url": url, "http_status": status,
-                         "headers_only": headers_only, "via": "curl",
+                         "headers_only": headers_only, "method": method.as_str(), "via": "curl",
                          "text": if headers_only { String::new() } else { body.clone() },
                          "headers": if headers_only { body } else { String::new() },
                          "truncated": trunc, "exit_code": cap.code,
@@ -1995,10 +2044,13 @@ fn t_web_fetch(args: &Value) -> TResult<Value> {
     if url.to_lowercase().starts_with("https://") {
         return err(501, "https fetch needs curl (not installed on this host)");
     }
+    if (method != "GET" && method != "HEAD") || body_arg.is_some() {
+        return err(501, "non-GET web_fetch needs curl (not installed on this host)");
+    }
     let (status, headers, body) = fetch_http_native(url, timeout, max_bytes, headers_only)?;
     let (text, trunc) = cap_text(&body, max_bytes);
     Ok(json!({"ok": (200..300).contains(&status), "url": url, "http_status": status,
-              "headers_only": headers_only, "via": "native-http",
+              "headers_only": headers_only, "method": method.as_str(), "via": "native-http",
               "text": text, "headers": headers, "truncated": trunc}))
 }
 fn t_open_url(args: &Value) -> TResult<Value> {
@@ -2289,12 +2341,225 @@ fn t_agent_run(args: &Value) -> TResult<Value> {
               "stdout": o, "stderr": e, "stdout_truncated": ot, "stderr_truncated": et}))
 }
 
+// ---------------- v3.3 additions ----------------
+fn t_file_read_range(args: &Value) -> TResult<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let p = check_read_path(arg_str(args, "path").unwrap_or(""))?;
+    if !p.is_file() { return err(404, format!("not a file: {}", p.display())); }
+    let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let offset = arg_u64(args, "offset", 0);
+    let max_bytes = arg_u64(args, "max_bytes", 1_000_000).clamp(1, 5_000_000) as usize;
+    if offset >= size {
+        return Ok(json!({"path": p.display().to_string(), "size": size, "offset": offset,
+                         "bytes_read": 0, "next_offset": null, "eof": true,
+                         "content": "", "binary": false}));
+    }
+    let mut f = fs::File::open(&p).map_err(|e| ApiError::new(500, e.to_string()))?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| ApiError::new(500, e.to_string()))?;
+    let want = std::cmp::min(max_bytes as u64, size - offset);
+    let mut buf: Vec<u8> = Vec::new();
+    let n = f.take(want).read_to_end(&mut buf).map_err(|e| ApiError::new(500, e.to_string()))? as u64;
+    let next = if offset + n < size { json!(offset + n) } else { Value::Null };
+    match String::from_utf8(buf.clone()) {
+        Ok(text) => Ok(json!({"path": p.display().to_string(), "size": size, "offset": offset,
+                              "bytes_read": n, "next_offset": next, "eof": offset + n >= size,
+                              "content": text, "binary": false})),
+        Err(_) => Ok(json!({"path": p.display().to_string(), "size": size, "offset": offset,
+                            "bytes_read": n, "next_offset": next, "eof": offset + n >= size,
+                            "content_base64": b64(&buf), "binary": true})),
+    }
+}
+fn json_walk<'a>(v: &'a Value, query: &str) -> Option<&'a Value> {
+    let mut cur = v;
+    if query.is_empty() || query == "$" { return Some(cur); }
+    for seg in query.split('.') {
+        if seg.is_empty() { continue; }
+        let mut rest = seg;
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let end = stripped.find(']')?;
+            let idx: usize = stripped[..end].parse().ok()?;
+            cur = cur.as_array()?.get(idx)?;
+            rest = &stripped[end + 1..];
+        }
+        if !rest.is_empty() {
+            let (key, mut tail) = match rest.find('[') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, ""),
+            };
+            if !key.is_empty() { cur = cur.as_object()?.get(key)?; }
+            while let Some(stripped) = tail.strip_prefix('[') {
+                let end = stripped.find(']')?;
+                let idx: usize = stripped[..end].parse().ok()?;
+                cur = cur.as_array()?.get(idx)?;
+                tail = &stripped[end + 1..];
+            }
+        }
+    }
+    Some(cur)
+}
+fn t_json_query(args: &Value) -> TResult<Value> {
+    let query = arg_str(args, "query").unwrap_or("");
+    if query.is_empty() { return err(400, "query required (dotted path, e.g. a.b[0].c)"); }
+    let text: String = if let Some(p) = arg_str(args, "path") {
+        let path = check_read_path(p)?;
+        if !path.is_file() { return err(404, format!("not a file: {}", path.display())); }
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > cfg().file_read_max_mb * 1024 * 1024 { return err(413, "file too large for json_query (page through it with file_read_range)"); }
+        fs::read_to_string(&path).map_err(|e| ApiError::new(400, format!("read/utf8: {}", e)))?
+    } else if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
+        if t.len() > 1_000_000 { return err(413, "text too large for json_query"); }
+        t.to_string()
+    } else { return err(400, "provide path or text"); };
+    let doc: Value = serde_json::from_str(&text).map_err(|e| ApiError::new(400, format!("invalid JSON: {}", e)))?;
+    match json_walk(&doc, query) {
+        Some(v) => Ok(json!({"found": true, "query": query, "value": v})),
+        None => Ok(json!({"found": false, "query": query, "value": null})),
+    }
+}
+fn t_diff_files(args: &Value) -> TResult<Value> {
+    let pa = arg_str(args, "path_a").or_else(|| arg_str(args, "a")).unwrap_or("");
+    let pb = arg_str(args, "path_b").or_else(|| arg_str(args, "b")).unwrap_or("");
+    if pa.is_empty() || pb.is_empty() { return err(400, "path_a and path_b required"); }
+    let ya = check_read_path(pa)?;
+    let yb = check_read_path(pb)?;
+    if !ya.is_file() { return err(404, format!("not a file: {}", ya.display())); }
+    if !yb.is_file() { return err(404, format!("not a file: {}", yb.display())); }
+    let ta = fs::read_to_string(&ya).map_err(|e| ApiError::new(400, format!("read {}: {}", ya.display(), e)))?;
+    let tb = fs::read_to_string(&yb).map_err(|e| ApiError::new(400, format!("read {}: {}", yb.display(), e)))?;
+    let la: Vec<&str> = ta.lines().collect();
+    let lb: Vec<&str> = tb.lines().collect();
+    let (na, nb) = (la.len(), lb.len());
+    if (na as u64) * (nb as u64) > 4_000_000 { return err(413, "files too large to diff here (use git_diff)"); }
+    let mut dp = vec![vec![0u32; nb + 1]; na + 1];
+    for i in (0..na).rev() {
+        for j in (0..nb).rev() {
+            dp[i][j] = if la[i] == lb[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < na && j < nb {
+        if la[i] == lb[j] { out.push(format!("  {}", la[i])); i += 1; j += 1; }
+        else if dp[i + 1][j] >= dp[i][j + 1] { out.push(format!("- {}", la[i])); i += 1; }
+        else { out.push(format!("+ {}", lb[j])); j += 1; }
+    }
+    while i < na { out.push(format!("- {}", la[i])); i += 1; }
+    while j < nb { out.push(format!("+ {}", lb[j])); j += 1; }
+    let (diff, trunc) = cap_text(&out.join("\n"), cfg().tool_output_cap);
+    Ok(json!({"path_a": ya.display().to_string(), "path_b": yb.display().to_string(),
+              "lines_a": na, "lines_b": nb, "changed": ta != tb,
+              "diff": diff, "truncated": trunc}))
+}
+fn t_env_list(_args: &Value) -> TResult<Value> {
+    let sensitive = |k: &str| {
+        let u = k.to_ascii_uppercase();
+        ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE", "CREDENTIAL", "AUTH"]
+            .iter().any(|w| u.contains(w))
+    };
+    let mut vars = std::collections::BTreeMap::new();
+    let mut redacted: Vec<String> = Vec::new();
+    for (k, v) in std::env::vars() {
+        if sensitive(&k) { vars.insert(k.clone(), "***".to_string()); redacted.push(k); }
+        else { vars.insert(k, v); }
+    }
+    let count = vars.len();
+    Ok(json!({"count": count, "vars": vars, "redacted": redacted}))
+}
+fn git_rev_ok(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._/-^~{}".contains(c))
+}
+fn t_git_show(args: &Value) -> TResult<Value> {
+    if which("git").is_none() { return err(501, "git not found on this host"); }
+    let cwd = git_dir_arg(args)?;
+    let rev = arg_str(args, "rev").unwrap_or("HEAD");
+    if !git_rev_ok(rev) { return err(400, format!("invalid rev: {}", rev)); }
+    let cap = run_git(&cwd, &["show", "--stat", "-p", rev], 30);
+    let (out, trunc) = cap_text(&cap.stdout, cfg().tool_output_cap);
+    Ok(json!({"ok": cap.code == Some(0), "rev": rev, "cwd": cwd.display().to_string(),
+              "exit_code": cap.code, "output": out, "truncated": trunc,
+              "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_device_screenshot(args: &Value) -> TResult<Value> {
+    let bin = match which("termux-screenshot") {
+        Some(b) => b,
+        None => return err(501, "termux-screenshot not found (install the Termux:API app + termux-api package)"),
+    };
+    let out_arg = arg_str(args, "output").or_else(|| arg_str(args, "path"));
+    let p = match out_arg {
+        Some(o) => check_write_path(o)?,
+        None => cfg_dir().join("screenshot.png"),
+    };
+    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+    let out_s = p.display().to_string();
+    let argv: Vec<&str> = vec![bin.as_str(), "-o", out_s.as_str()];
+    let cap = run_argv(&argv, 30);
+    if !p.is_file() {
+        return Ok(json!({"ok": false, "via": "termux-screenshot", "exit_code": cap.code,
+                         "error": cap_text(cap.stderr.trim(), 2000).0,
+                         "detail": "screenshot file was not created (termux-screenshot -o unsupported on this build?)"}));
+    }
+    Ok(json!({"ok": true, "via": "termux-screenshot", "path": p.display().to_string(),
+              "size": fs::metadata(&p).map(|m| m.len()).unwrap_or(0)}))
+}
+fn tool_annotations(name: &str) -> Value {
+    match scope_of(name) {
+        Some("read") => {
+            let mut m = json!({"readOnlyHint": true, "idempotentHint": true});
+            if name == "web_fetch" { m["openWorldHint"] = json!(true); }
+            m
+        }
+        Some("write") => json!({"readOnlyHint": false, "destructiveHint": name == "delete_path"}),
+        _ => {
+            let mut m = json!({"readOnlyHint": false});
+            if matches!(name, "bash" | "adb_shell" | "adb_connect" | "open_url" | "telegram_send"
+                        | "mastodon_post" | "agent_run" | "device_screenshot") {
+                m["openWorldHint"] = json!(true);
+            }
+            m
+        }
+    }
+}
+fn mcp_resources_list() -> Value {
+    json!([
+        {"uri": "arena-bridge://prompt", "name": "Agent prompt",
+         "description": "The full agent briefing (same text as GET /prompt and the MCP initialize instructions).",
+         "mimeType": "text/plain"},
+        {"uri": "arena-bridge://config", "name": "Bridge configuration (redacted)",
+         "description": "Effective settings from config_get; tokens and hashes are never included.",
+         "mimeType": "application/json"},
+        {"uri": "arena-bridge://catalogue", "name": "Tool catalogue summary",
+         "description": "Every tool with its scope and group (names only; full schemas via tools/list).",
+         "mimeType": "application/json"}
+    ])
+}
+fn mcp_resource_contents(uri: &str) -> Option<Value> {
+    match uri {
+        "arena-bridge://prompt" => Some(json!([{"uri": uri, "mimeType": "text/plain", "text": prompt_text()}])),
+        "arena-bridge://config" => {
+            let v = t_config_get(&json!({})).ok()?;
+            Some(json!([{"uri": uri, "mimeType": "application/json",
+                         "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]))
+        }
+        "arena-bridge://catalogue" => {
+            let snap = catalog_snapshot();
+            let tools: Vec<Value> = snap.iter().map(|t| {
+                let n = tool_name_of(t);
+                json!({"name": n, "scope": scope_of(&n).unwrap_or("plugin"), "group": tool_group(&n)})
+            }).collect();
+            let text = serde_json::to_string_pretty(&json!({"count": tools.len(), "tools": tools})).unwrap_or_default();
+            Some(json!([{"uri": uri, "mimeType": "application/json", "text": text}]))
+        }
+        _ => None,
+    }
+}
+
 fn builtin_scope_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "bash" | "start_process" | "read_process_output" | "write_process" | "kill_process"
         | "adb_connect" | "adb_shell" | "wake_lock" | "wake_unlock"
         | "config_set" | "plugin_reload" | "apply_patch" | "open_url" | "video_thumbnail"
-        | "media_convert" | "telegram_send" | "mastodon_post" | "agent_run" => "exec",
+        | "media_convert" | "telegram_send" | "mastodon_post" | "agent_run" | "device_screenshot" => "exec",
         "write_file" | "edit_file" | "delete_path" | "file_put" | "log_note" | "notify_user"
         | "todo_write" => "write",
         "read_file" | "list_dir" | "search_files" | "file_get" | "sysinfo" | "audit_log"
@@ -2302,6 +2567,7 @@ fn builtin_scope_of(tool: &str) -> Option<&'static str> {
         | "config_get" | "doctor" | "tool_which" | "file_stat" | "disk_usage" | "file_tail"
         | "hash_file" | "process_list" | "port_list" | "plugins_list"
         | "glob_files" | "git_status" | "git_diff" | "git_log" | "todo_read"
+        | "file_read_range" | "json_query" | "diff_files" | "env_list" | "git_show"
         | "skills_list" | "skill_read" | "catalog_search" | "web_fetch" | "dns_lookup"
         | "whois_lookup" | "ssl_cert_info" | "video_probe" => "read",
         "chrome_launch" | "chrome_profiles" | "chrome_attach" | "chrome_tabs" | "chrome_activate" | "chrome_open"
@@ -2385,6 +2651,12 @@ fn dispatch(tool: &str, args: &Value, scope: &str) -> TResult<Value> {
         "telegram_send" => t_telegram_send(args),
         "mastodon_post" => t_mastodon_post(args),
         "agent_run" => t_agent_run(args),
+        "file_read_range" => t_file_read_range(args),
+        "json_query" => t_json_query(args),
+        "diff_files" => t_diff_files(args),
+        "env_list" => t_env_list(args),
+        "git_show" => t_git_show(args),
+        "device_screenshot" => t_device_screenshot(args),
         _ => match plugin_by_name(tool) {
             Some(p) => run_plugin(&p, args),
             None => err(404, format!("unknown tool: {}", tool)),
@@ -2399,7 +2671,7 @@ fn tool_obj_full(name: &str, desc: &str, props: Value, required: Value) -> Value
     json!({"name": name, "description": desc,
            "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": true}})
 }
-fn catalog() -> Vec<Value> {
+fn build_catalog() -> Vec<Value> {
     let s = json!({"type": "string"}); let i = json!({"type": "integer"});
     let b = json!({"type": "boolean"}); let o = json!({"type": "object"});
     vec![
@@ -2487,7 +2759,7 @@ fn catalog() -> Vec<Value> {
         tool_obj_full("skill_read", "Read one skill's instructions (SKILL.md).",
             json!({"name": s}), json!(["name"])),
         tool_obj_full("web_fetch", "Fetch an http(s) URL via curl (or native http). Headers-only mode available.",
-            json!({"url": s, "timeout_sec": i, "max_bytes": i, "headers_only": b}), json!(["url"])),
+            json!({"url": s, "method": s, "body": s, "headers": o, "timeout_sec": i, "max_bytes": i, "headers_only": b}), json!(["url"])),
         tool_obj_full("open_url", "Open a URL in the host browser/opener. Admin only.",
             json!({"url": s}), json!(["url"])),
         tool_obj_full("dns_lookup", "Resolve a hostname/IP (OSINT basic).",
@@ -2508,6 +2780,17 @@ fn catalog() -> Vec<Value> {
             json!({"message": s, "text": s, "visibility": s, "confirm": b}), json!(["message"])),
         tool_obj_full("agent_run", "Run an allowlisted agent CLI (claude/codex templates or argv with {prompt}). Admin only.",
             json!({"program": s, "prompt": s, "argv": {"type": "array", "items": s}, "path": s, "timeout_sec": i}), json!(["program", "prompt"])),
+        tool_obj_full("file_read_range", "Read a byte range of a file (offset+max_bytes; pages through huge files).",
+            json!({"path": s, "offset": i, "max_bytes": i}), json!(["path"])),
+        tool_obj_full("json_query", "Extract a dotted path (a.b[0].c) from a JSON file or text.",
+            json!({"path": s, "text": s, "query": s}), json!(["query"])),
+        tool_obj_full("diff_files", "Line-based diff between two text files (-/+ lines).",
+            json!({"path_a": s, "path_b": s}), json!(["path_a", "path_b"])),
+        tool_obj("env_list", "List host environment variables (secret-looking values redacted)."),
+        tool_obj_full("git_show", "git show (stat + diff) for a rev in a directory.",
+            json!({"path": s, "rev": s}), json!([])),
+        tool_obj_full("device_screenshot", "Save a screenshot via termux-screenshot (Termux:API) when installed. Admin only.",
+            json!({"output": s, "path": s}), json!([])),
         tool_obj("chrome_snapshot", "Browser control - unavailable on Android/Termux host in bridge v3."),
         tool_obj("mac_see", "macOS desktop control - unavailable on Android/Termux host in bridge v3."),
     ]
@@ -2527,7 +2810,7 @@ fn health_obj() -> Value {
     json!({"ok": true, "mode": "local-rewrite-rust", "device": "localhost", "version": VERSION,
            "uptime_sec": START.get().map(|t| t.elapsed().as_secs()).unwrap_or(0),
            "pending_approvals": 0, "bridge_pid": bpid, "port": cfg().port,
-           "audit_count": audit_count, "tools_count": catalog().len(),
+           "audit_count": audit_count, "tools_count": catalog_snapshot().len(),
            "plugins_loaded": plugin_count(), "plugins_enabled": cfg().plugins_enabled})
 }
 fn prompt_text() -> String {
@@ -2569,6 +2852,13 @@ WORKING PATTERNS THAT MATTER
   telegram_send/mastodon_post with confirm:true, agent_run for allowlisted agent CLIs)
   report honest not-configured/unavailable states — never invent results.
   catalog_search finds tools outside a reduced MCP profile (GET /tools?profile=core).
+  More native tools: file_read_range (byte ranges through huge files), json_query
+  (dotted paths in JSON), diff_files (line diff between two files), env_list
+  (redacted environment), git_show, device_screenshot (Termux:API screenshot
+  when installed). web_fetch supports method/body/headers (curl path).
+  MCP resources: arena-bridge://prompt, arena-bridge://config (redacted),
+  arena-bridge://catalogue. tools/list carries per-tool annotations
+  (readOnlyHint/destructiveHint/openWorldHint) — respect them.
 
 SAFETY — HARD RULES (the bridge enforces several; never try to circumvent them)
 - No su / sudo / root / reboot / fastboot. No writes to /system, /vendor, /proc, /sys, /dev.
@@ -2880,13 +3170,21 @@ fn handle_mcp(req: Request, body: Value, scope: &str, profile: &str, groups: &[S
     match method.as_str() {
         "initialize" => {
             let pv = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-03-26");
-            reply(req, json!({"protocolVersion": pv, "capabilities": {"tools": {}},
+            reply(req, json!({"protocolVersion": pv, "capabilities": {"tools": {}, "resources": {}},
                               "serverInfo": {"name": "arena-bridge-rust", "version": VERSION},
                               "instructions": prompt_text()}))
         }
         "ping" => reply(req, json!({})),
         "prompts/list" => reply(req, json!({"prompts": []})),
-        "resources/list" => reply(req, json!({"resources": []})),
+        "resources/list" => reply(req, json!({"resources": mcp_resources_list()})),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match mcp_resource_contents(&uri) {
+                Some(contents) => reply(req, json!({"contents": contents})),
+                None => respond_json(req, 200, &json!({"jsonrpc": "2.0", "id": mid,
+                    "error": {"code": -32602, "message": format!("unknown resource: {}", uri)}})),
+            }
+        }
         "resources/templates/list" => reply(req, json!({"resourceTemplates": []})),
         "logging/setLevel" => reply(req, json!({})),
         "tools/list" => {
@@ -2894,7 +3192,12 @@ fn handle_mcp(req: Request, body: Value, scope: &str, profile: &str, groups: &[S
             let g2: Vec<String> = params.get("groups").and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_else(|| groups.to_vec());
-            reply(req, json!({"tools": catalog_filtered(p2, &g2)}))
+            let mut tools = catalog_filtered(p2, &g2);
+            for t in tools.iter_mut() {
+                let nm = tool_name_of(t);
+                if let Some(o) = t.as_object_mut() { o.insert("annotations".to_string(), tool_annotations(&nm)); }
+            }
+            reply(req, json!({"tools": tools}))
         }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
