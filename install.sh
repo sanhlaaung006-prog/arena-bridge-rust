@@ -11,13 +11,11 @@ case "${PREFIX:-}" in
   *) DEST="${ARENA_BRIDGE_INSTALL_DIR:-$HOME/.local/bin}" ;;
 esac
 mkdir -p "$DEST"
-cp target/release/arena-bridge-rust "$DEST/arena-bridge"
+# Stage + rename (never cp over a running binary — "Text file busy").
+cp target/release/arena-bridge-rust "$DEST/.arena-bridge.new"
+mv -f "$DEST/.arena-bridge.new" "$DEST/arena-bridge"
 chmod +x "$DEST/arena-bridge"
-cat > "$DEST/start-rust-bridge" <<'EOF'
-#!/usr/bin/env bash
-# One-command start: bridge with the default config, foreground.
-exec arena-bridge --config "${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}" "$@"
-EOF
+cp start-rust-bridge.sh "$DEST/start-rust-bridge"
 chmod +x "$DEST/start-rust-bridge"
 echo "Installed:"
 echo "  $DEST/arena-bridge"
