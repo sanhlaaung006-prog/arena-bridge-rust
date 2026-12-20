@@ -6,6 +6,8 @@
 #   start-rust-bridge --restart  kill any running bridge, then start fresh
 #   start-rust-bridge --stop     stop bridge + tunnel
 #   start-rust-bridge --status   diagnose only (report, change nothing)
+#   start-rust-bridge --guide    print the short paste-to-agent block
+#                                (URL + tokens; also printed on every start)
 #
 # Guardrails (never leaves duplicates):
 #   * healthy bridge on the port  -> kept as-is; stray bridge processes
@@ -43,7 +45,8 @@ for a in "$@"; do
     --stop) MODE="stop" ;;
     --status) MODE="status" ;;
     --restart) MODE="restart" ;;
-    *) echo "unknown option: $a (try --fg / --stop / --status / --restart)" >&2; exit 2 ;;
+    --guide) MODE="guide" ;;
+    *) echo "unknown option: $a (try --fg / --stop / --status / --restart / --guide)" >&2; exit 2 ;;
   esac
 done
 
@@ -292,6 +295,47 @@ success_lines() {
   if [ -n "$url" ]; then say "Public: $url"; else say "Public: (no tunnel URL)"; fi
 }
 
+short_guide() {
+  # Short paste-to-agent block: printed on every successful start so the
+  # agent can be prompted immediately, and saved (0600) next to the long
+  # guide from show-guide.sh. $1 = health JSON (may be empty pre-start).
+  local h="${1:-}" url tok rotok ver out f
+  url="$(current_url)"
+  [ -n "$url" ] || url="http://127.0.0.1:$PORT"
+  tok="$(cat "$V2/token.txt" 2>/dev/null || true)"
+  [ -n "$tok" ] || tok="<no token.txt found — see show-guide.sh>"
+  rotok="$(cat "$V2/token_readonly.txt" 2>/dev/null || true)"
+  ver="Arena Bridge"
+  if [ -n "$h" ]; then
+    local v; v="$(str_field "$h" version)"
+    [ -n "$v" ] && ver="Arena Bridge $v"
+  fi
+  out="$(
+cat <<EOF
+>>> SHORT AGENT GUIDE — paste to your agent (tokens inside: keep private) >>>
+$ver — control THIS phone over HTTP. 102 tools (files, shell, git, media, web, ADB, skills).
+URL:            $url
+Local address:  http://127.0.0.1:$PORT
+Admin token:    $tok
+Readonly token: ${rotok:-(none created)}
+Agent steps: 1) GET /health (no auth)  2) GET /prompt (full manual — read it first)
+  3) POST /call {"tool":"doctor","args":{}} — header: Authorization: Bearer <admin token>
+Discover tools: GET /tools (or ?profile=core for a small set), or the catalog_search tool.
+Safety: token ONLY in the Authorization header, never in URL/logs; delete_path goes to
+trash; no su/root/reboot; ask me before public posts or sub-agent runs.
+<<< END SHORT GUIDE <<<
+EOF
+  )"
+  printf '%s\n' "$out"
+  if [ "$MODE" = "guide" ] && ! is_healthy "$h"; then
+    echo "note: bridge is NOT answering on port $PORT right now — run: start-rust-bridge"
+  fi
+  f="$V2/AGENT-GUIDE-SHORT.txt"
+  if (umask 077; printf '%s\n' "$out" > "$f") 2>/dev/null; then
+    echo "(short guide also saved to $f — long version: bash show-guide.sh)"
+  fi
+}
+
 # ---------------- main ----------------
 parse_port
 resolve_binary
@@ -299,6 +343,11 @@ resolve_binary
 if [ "$MODE" = "status" ]; then
   report "$(health_json)"
   is_healthy "$(health_json)" && exit 0 || exit 1
+fi
+
+if [ "$MODE" = "guide" ]; then
+  short_guide "$(health_json)"
+  exit 0
 fi
 
 acquire_lock
@@ -333,6 +382,7 @@ if [ "$MODE" != "restart" ] && is_healthy "$H"; then
   self_install
   say "already running:"
   success_lines "$H"
+  short_guide "$H"
   exit 0
 fi
 
@@ -364,6 +414,7 @@ if [ "$MODE" = "fg" ]; then
   self_install
   rm -rf "$LOCK" 2>/dev/null || true
   trap - EXIT INT TERM
+  short_guide ""
   say "Arena Bridge running in foreground (Ctrl+C stops) — $BIN"
   exec "$BIN" --config "$CFG"
 fi
@@ -386,4 +437,5 @@ fi
 heal_tunnel
 self_install
 success_lines "$H"
+short_guide "$H"
 exit 0
