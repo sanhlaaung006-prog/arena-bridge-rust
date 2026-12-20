@@ -14,7 +14,7 @@
 #   4. installs the new binary + fresh start-bridge.sh into
 #      ~/.arena-bridge-rust (config and tokens in ~/.arena-bridge-v2 are
 #      untouched), restarts bridge + tunnel
-#   5. verifies /health version + tool count (96+), else ROLLS BACK
+#   5. verifies /health version + tool count (102+), else ROLLS BACK
 #   6. installs the example skills (existing ones are kept) and prints
 #      the new public URL (tunnel restarts change the URL)
 #
@@ -88,7 +88,13 @@ fi
 SAME_DIR=0
 case "$PWD" in "$INSTALL_DIR") SAME_DIR=1 ;; esac
 if [ "$SAME_DIR" -eq 0 ]; then
-  cp "$BIN" "$CANON" && chmod +x "$CANON" && echo "    installed: $CANON"
+  # Never cp straight over $CANON: the running bridge makes that fail with
+  # "Text file busy". Stage beside it, then rename over it (the running
+  # process keeps executing the old inode until the restart below).
+  cp "$BIN" "$CANON.new" || fail "staging the new binary failed — bridge unchanged"
+  chmod +x "$CANON.new"
+  mv -f "$CANON.new" "$CANON" || fail "installing the new binary failed — bridge unchanged"
+  echo "    installed: $CANON"
 else
   echo "    (running from the install dir — binary already in place)"
 fi
@@ -97,7 +103,10 @@ cp upgrade-phone.sh "$INSTALL_DIR/upgrade-phone.sh" 2>/dev/null || true
 
 rollback() {
   echo "ROLLBACK: restoring previous binary and restarting it..."
-  if [ -n "$BAK" ] && [ -f "$BAK" ]; then cp "$BAK" "$CANON"; fi
+  if [ -n "$BAK" ] && [ -f "$BAK" ]; then
+    cp "$BAK" "$CANON.new" && mv -f "$CANON.new" "$CANON" \
+      || echo "    (rollback restore failed — previous binary still in place)"
+  fi
   if [ -f "$V2/bridge.pid" ]; then kill "$(cat "$V2/bridge.pid")" 2>/dev/null || true; fi
   if [ -f "$V2/tunnel.pid" ]; then kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || true; fi
   sleep 2
@@ -135,7 +144,7 @@ echo "    tools visible: $COUNT (expect 102 built-ins + any plugins)"
 case "$COUNT" in
   ''|*[!0-9]*) rollback; fail "could not count tools after upgrade — rolled back" ;;
 esac
-if [ "$COUNT" -lt 96 ]; then
+if [ "$COUNT" -lt 102 ]; then
   rollback
   fail "only $COUNT tools visible (expected >= 102) — rolled back"
 fi
