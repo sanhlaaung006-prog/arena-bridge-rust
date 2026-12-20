@@ -76,3 +76,6 @@ URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | he
 echo "Local health: $(curl -s -m 5 http://127.0.0.1:8788/health)"
 echo "Public URL:   $URL"
 [ -n "$URL" ] && echo "$URL" > "$V2/public-url.txt"
+if [ -f "$SCRIPT_DIR/show-guide.sh" ]; then
+    echo "Agent guide (copy-paste block with URL + token):  bash $SCRIPT_DIR/show-guide.sh"
+fi

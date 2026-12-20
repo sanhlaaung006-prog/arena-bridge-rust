@@ -204,13 +204,34 @@ limits, error meanings, and copy-paste examples (curl + Python + MCP).
 Point your agent at it, or paste [`docs/AGENT_PROMPT.md`](docs/AGENT_PROMPT.md)
 into its system prompt.
 
-## Android / Termux
+## Android / Termux — the simple way
+
+One paste in Termux does everything: installs the packages, downloads
+and builds the bridge, creates the config and both tokens, installs
+into `~/.arena-bridge-rust`, starts bridge + tunnel, verifies it, and
+prints one **guide block** (public URL + admin token + agent
+instructions) for you to copy-paste into your agent:
 
 ```bash
-pkg install rust cloudflared   # build tools + tunnel
-git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git ~/.arena-bridge-rust
-cd ~/.arena-bridge-rust && cargo build --release
-bash start-bridge.sh          # bridge + tunnel (+ supervisor if installed)
+curl -fsSL https://raw.githubusercontent.com/sanhlaaung006-prog/arena-bridge-rust/main/install-phone.sh | bash
+```
+
+Then paste the whole block to your agent. It connects, reads
+`GET /prompt`, checks `doctor`/`config_get`, and from then on you just
+describe what you want in plain words ("let it write only in
+Downloads", "turn on the git-workflow skill", "show me your settings")
+and it configures this phone itself with the bridge's config tools.
+Re-print the guide anytime with
+`bash ~/.arena-bridge-rust/show-guide.sh`. The block contains your
+admin token — paste it only into your own agent's chat, never publicly.
+
+The manual equivalent (what the one-liner does for you):
+
+```bash
+pkg install git rust cloudflared curl python
+git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git ~/arena-bridge
+cd ~/arena-bridge && bash install-phone.sh   # build, install, configure, start, guide
+bash ~/.arena-bridge-rust/start-bridge.sh    # later starts (idempotent)
 ```
 
 `start-bridge.sh` is idempotent: it starts only what's down, fixes
@@ -237,17 +258,12 @@ cargo build --release
 # restart the bridge (and tunnel) with your usual method
 ```
 
-On the phone, one script does the whole upgrade on-device (build,
-self-test on a spare port, backup + install into
-`~/.arena-bridge-rust`, restart, verify version + tool count, automatic
-rollback to the previous binary if verification fails, example skills
-installed, new public URL printed). It works whether the install dir is
-a git checkout or a plain synced copy — clone fresh anywhere:
-
-```bash
-git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git ~/bridge-32
-cd ~/bridge-32 && bash upgrade-phone.sh
-```
+On the phone, re-run the installer one-liner from the Android
+section above — it updates in place (build, self-test, backup +
+install into `~/.arena-bridge-rust`, restart, verify version + tool
+count, automatic rollback on failure; config, tokens and skills are
+preserved) and prints a fresh guide block. From an existing clone,
+`bash upgrade-phone.sh` does the same without the download step.
 
 The upgrade script reads the admin token from
 `~/.arena-bridge-v2/token.txt` on the device itself — the token is sent
@@ -334,6 +350,8 @@ src/main.rs                     the whole bridge (tools, HTTP, MCP, plugins engi
 config.example.json             annotated starter config
 run.sh / install.sh             one-command runners
 start-bridge.sh                 idempotent bridge + tunnel (+ supervisor) starter
+install-phone.sh                one-paste Termux installer (deps → build → configure → start → guide)
+show-guide.sh                   prints the copy-paste agent guide block (URL + tokens + instructions)
 upgrade-phone.sh                on-device Android upgrade with backup/rollback
 test_sandbox.py                 75-check integration suite
 docs/                           CONFIGURATION / MCP / PLUGINS / SKILLS / CONNECTORS / AGENT_PROMPT
