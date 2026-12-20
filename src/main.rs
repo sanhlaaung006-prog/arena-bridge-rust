@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-const VERSION: &str = "3.1.0-rust.1";
+const VERSION: &str = "3.1.1-rust.1";
 const SYSTEM_PREFIXES: [&str; 6] = ["/system", "/vendor", "/proc", "/sys", "/dev", "/product"];
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -524,8 +524,10 @@ fn t_read_file(args: &Value) -> TResult<Value> {
     let offset = arg_u64(args, "offset", 0) as usize;
     let limit = arg_u64(args, "limit", 10000) as usize;
     let sel: Vec<&str> = lines.iter().skip(offset).take(limit).cloned().collect();
+    let numbered: Vec<String> = sel.iter().enumerate()
+        .map(|(i, l)| format!("{}|{}", offset + i + 1, l)).collect();
     Ok(json!({"path": p.display().to_string(), "size": size, "total_lines": lines.len(),
-              "offset": offset, "content": sel.join("\n")}))
+              "offset": offset, "content": sel.join("\n"), "numbered_content": numbered.join("\n")}))
 }
 fn b64(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1503,16 +1505,208 @@ fn t_port_list(args: &Value) -> TResult<Value> {
               "note": "pid/comm are best-effort via /proc/*/fd; empty on hosts without /proc"}))
 }
 
+// ---------------- agent-native coding tools ----------------
+// Glob / git / patch / todo: the everyday capabilities a coding agent
+// expects from its harness, implemented natively in the bridge.
+fn path_glob_match(pattern: &str, rel: &str) -> bool {
+    fn segs_match(p: &[&str], s: &[&str]) -> bool {
+        if p.is_empty() { return s.is_empty(); }
+        if p[0] == "**" {
+            for i in 0..=s.len() { if segs_match(&p[1..], &s[i..]) { return true; } }
+            return false;
+        }
+        if s.is_empty() { return false; }
+        glob_match(p[0], s[0]) && segs_match(&p[1..], &s[1..])
+    }
+    let ps: Vec<&str> = pattern.split('/').filter(|x| !x.is_empty()).collect();
+    let ss: Vec<&str> = rel.split('/').filter(|x| !x.is_empty()).collect();
+    segs_match(&ps, &ss)
+}
+fn t_glob_files(args: &Value) -> TResult<Value> {
+    let base = check_read_path(arg_str(args, "path").unwrap_or("."))?;
+    if !base.is_dir() { return err(400, format!("path not a directory: {}", base.display())); }
+    let pattern = arg_str(args, "pattern").or_else(|| arg_str(args, "glob"))
+        .ok_or_else(|| ApiError::new(400, "pattern required"))?;
+    let maxr = arg_u64(args, "max_results", 200).clamp(1, 1000) as usize;
+    let mut out: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<PathBuf> = vec![base.clone()];
+    let mut visited: usize = 0;
+    while let Some(dir) = stack.pop() {
+        let mut names: Vec<PathBuf> = match fs::read_dir(&dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => continue,
+        };
+        names.sort();
+        for full in names.into_iter().rev() {
+            visited += 1;
+            if visited > 200_000 { truncated = true; break; }
+            if is_denied(&full) { continue; }
+            let ft = match fs::symlink_metadata(&full) { Ok(m) => m.file_type(), Err(_) => continue };
+            if ft.is_dir() {
+                let name = full.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                if ["target", ".git", "node_modules"].contains(&name.as_str()) { continue; }
+                stack.push(full.clone());
+            }
+            let rel = full.strip_prefix(&base).map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| full.display().to_string());
+            let matched = if !pattern.contains('/') {
+                let fname = full.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                glob_match(pattern, &fname)
+            } else {
+                path_glob_match(pattern, &rel)
+            };
+            if matched {
+                out.push(json!({"path": full.display().to_string(), "relative": rel,
+                                "type": if ft.is_dir() { "dir" } else { "file" },
+                                "size": fs::symlink_metadata(&full).map(|m| m.len()).unwrap_or(0)}));
+                if out.len() >= maxr { truncated = true; break; }
+            }
+        }
+        if truncated { break; }
+    }
+    Ok(json!({"base": base.display().to_string(), "pattern": pattern,
+              "matches": out, "count": out.len(), "truncated": truncated}))
+}
+fn git_dir_arg(args: &Value) -> TResult<PathBuf> {
+    let raw = arg_str(args, "path").or_else(|| arg_str(args, "cwd")).unwrap_or(".");
+    let p = abspath_str(raw)?;
+    if !p.is_dir() { return err(400, format!("not a directory: {}", p.display())); }
+    Ok(p)
+}
+fn run_git(cwd: &Path, argv: &[&str], timeout: u64) -> Capture {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(cwd).args(argv);
+    run_capture(c, timeout)
+}
+fn t_git_status(args: &Value) -> TResult<Value> {
+    if which("git").is_none() { return err(501, "git not found on this host"); }
+    let cwd = git_dir_arg(args)?;
+    let cap = run_git(&cwd, &["status", "--porcelain=v1", "-b"], 30);
+    let mut branch = String::new();
+    let mut entries: Vec<Value> = Vec::new();
+    for line in cap.stdout.lines() {
+        if let Some(b) = line.strip_prefix("## ") {
+            branch = b.trim().to_string();
+        } else if line.len() >= 3 {
+            entries.push(json!({"status": line[..2].trim(), "path": line[3..].trim(),
+                                "raw": line}));
+        }
+    }
+    Ok(json!({"ok": cap.code == Some(0), "exit_code": cap.code, "cwd": cwd.display().to_string(),
+              "branch": branch, "dirty": !entries.is_empty(), "entries": entries,
+              "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_git_diff(args: &Value) -> TResult<Value> {
+    if which("git").is_none() { return err(501, "git not found on this host"); }
+    let cwd = git_dir_arg(args)?;
+    let mut argv: Vec<String> = vec!["diff".into()];
+    if args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false) { argv.push("--cached".into()); }
+    if args.get("stat").and_then(|v| v.as_bool()).unwrap_or(false) { argv.push("--stat".into()); }
+    let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+    let cap = run_git(&cwd, &refs, 60);
+    let (text, trunc) = cap_text(&cap.stdout, cfg().tool_output_cap);
+    Ok(json!({"ok": cap.code == Some(0), "exit_code": cap.code, "cwd": cwd.display().to_string(),
+              "staged": args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false),
+              "diff": text, "truncated": trunc,
+              "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_git_log(args: &Value) -> TResult<Value> {
+    if which("git").is_none() { return err(501, "git not found on this host"); }
+    let cwd = git_dir_arg(args)?;
+    let limit = arg_u64(args, "limit", 20).clamp(1, 200);
+    let nflag = format!("-{}", limit);
+    let cap = run_git(&cwd, &["log", "--oneline", "--decorate", &nflag], 30);
+    let lines: Vec<String> = cap.stdout.lines().map(|l| l.to_string()).collect();
+    Ok(json!({"ok": cap.code == Some(0), "exit_code": cap.code, "cwd": cwd.display().to_string(),
+              "log": lines, "detail": cap_text(cap.stderr.trim(), 2000).0}))
+}
+fn t_apply_patch(args: &Value) -> TResult<Value> {
+    let patch = arg_str(args, "patch").ok_or_else(|| ApiError::new(400, "patch required (unified diff text)"))?;
+    let cwd = { let p = check_write_path(arg_str(args, "path").or_else(|| arg_str(args, "cwd")).unwrap_or("."))?;
+                if !p.is_dir() { return err(400, format!("not a directory: {}", p.display())); } p };
+    for line in patch.lines() {
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            let target = line[4..].trim().split_whitespace().next().unwrap_or("");
+            if target != "/dev/null" && (target.starts_with('/') || target.split('/').any(|c| c == "..")) {
+                return err(403, format!("patch path escapes the target dir: {}", target));
+            }
+        }
+    }
+    let timeout = arg_u64(args, "timeout_sec", 60).clamp(1, cfg().bash_max_timeout);
+    if which("git").is_some() {
+        let cwd_s = cwd.to_string_lossy().to_string();
+        let mut check = Command::new("git");
+        check.arg("-C").arg(&cwd_s).args(["apply", "--check", "-"]);
+        let chk = run_capture_stdin(check, patch.as_bytes(), timeout);
+        if chk.timed_out { return err(504, "git apply --check timed out"); }
+        if chk.code != Some(0) {
+            return err(400, format!("patch does not apply cleanly: {}", cap_text(chk.stderr.trim(), 2000).0));
+        }
+        let mut apply = Command::new("git");
+        apply.arg("-C").arg(&cwd_s).args(["apply", "-"]);
+        let done = run_capture_stdin(apply, patch.as_bytes(), timeout);
+        if done.code == Some(0) {
+            return Ok(json!({"ok": true, "via": "git apply", "cwd": cwd.display().to_string(),
+                             "checked": true}));
+        }
+        return err(502, format!("git apply failed: {}", cap_text(done.stderr.trim(), 2000).0));
+    }
+    if let Some(patchbin) = which("patch") {
+        let strip = arg_u64(args, "strip", 1).clamp(0, 5);
+        let mut cmd = Command::new(&patchbin);
+        cmd.current_dir(&cwd).arg(format!("-p{}", strip)).arg("--forward");
+        let done = run_capture_stdin(cmd, patch.as_bytes(), timeout);
+        if done.code == Some(0) {
+            return Ok(json!({"ok": true, "via": "patch", "cwd": cwd.display().to_string()}));
+        }
+        return err(502, format!("patch failed: {}", cap_text(done.stderr.trim(), 2000).0));
+    }
+    err(501, "neither git nor patch found on this host")
+}
+fn todo_path() -> PathBuf { cfg_dir().join("todos.json") }
+fn load_todos() -> Vec<Value> {
+    let raw: Value = fs::read_to_string(todo_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!([]));
+    match raw { Value::Array(a) => a, _ => Vec::new() }
+}
+fn t_todo_write(args: &Value) -> TResult<Value> {
+    let arr = args.get("todos").and_then(|v| v.as_array())
+        .ok_or_else(|| ApiError::new(400, "todos must be an array"))?;
+    if arr.len() > 100 { return err(400, "at most 100 todos"); }
+    let mut clean: Vec<Value> = Vec::new();
+    for item in arr {
+        let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if content.is_empty() { return err(400, "each todo needs non-empty content"); }
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+        if !["pending", "in_progress", "completed"].contains(&status) {
+            return err(400, format!("invalid todo status: {}", status));
+        }
+        clean.push(json!({"content": content, "status": status}));
+    }
+    let p = todo_path();
+    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+    fs::write(&p, serde_json::to_string_pretty(&json!(clean)).unwrap())
+        .map_err(|e| ApiError::new(500, e.to_string()))?;
+    Ok(json!({"ok": true, "todos": clean, "count": clean.len()}))
+}
+fn t_todo_read(_args: &Value) -> TResult<Value> {
+    let todos = load_todos();
+    Ok(json!({"todos": todos, "count": todos.len()}))
+}
+
 fn builtin_scope_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "bash" | "start_process" | "read_process_output" | "write_process" | "kill_process"
         | "adb_connect" | "adb_shell" | "wake_lock" | "wake_unlock"
-        | "config_set" | "plugin_reload" => "exec",
-        "write_file" | "edit_file" | "delete_path" | "file_put" | "log_note" | "notify_user" => "write",
+        | "config_set" | "plugin_reload" | "apply_patch" => "exec",
+        "write_file" | "edit_file" | "delete_path" | "file_put" | "log_note" | "notify_user"
+        | "todo_write" => "write",
         "read_file" | "list_dir" | "search_files" | "file_get" | "sysinfo" | "audit_log"
         | "audit_artifact" | "list_processes" | "adb_devices" | "telegram_inbox" | "telegram_status"
         | "config_get" | "doctor" | "tool_which" | "file_stat" | "disk_usage" | "file_tail"
-        | "hash_file" | "process_list" | "port_list" | "plugins_list" => "read",
+        | "hash_file" | "process_list" | "port_list" | "plugins_list"
+        | "glob_files" | "git_status" | "git_diff" | "git_log" | "todo_read" => "read",
         "chrome_launch" | "chrome_profiles" | "chrome_attach" | "chrome_tabs" | "chrome_activate" | "chrome_open"
         | "chrome_navigate" | "chrome_snapshot" | "chrome_observe" | "chrome_fill_editor" | "chrome_wait_for"
         | "chrome_click" | "chrome_type" | "chrome_press" | "chrome_screenshot" | "chrome_evaluate" | "chrome_stop"
@@ -1573,6 +1767,13 @@ fn dispatch(tool: &str, args: &Value, scope: &str) -> TResult<Value> {
         "port_list" => t_port_list(args),
         "plugins_list" => t_plugins_list(args),
         "plugin_reload" => t_plugin_reload(args),
+        "glob_files" => t_glob_files(args),
+        "git_status" => t_git_status(args),
+        "git_diff" => t_git_diff(args),
+        "git_log" => t_git_log(args),
+        "apply_patch" => t_apply_patch(args),
+        "todo_write" => t_todo_write(args),
+        "todo_read" => t_todo_read(args),
         _ => match plugin_by_name(tool) {
             Some(p) => run_plugin(&p, args),
             None => err(404, format!("unknown tool: {}", tool)),
@@ -1656,6 +1857,19 @@ fn catalog() -> Vec<Value> {
             json!({"limit": i, "listening_only": b}), json!([])),
         tool_obj("plugins_list", "List loaded plugins (manifest tools) and load errors."),
         tool_obj("plugin_reload", "Rescan the plugins directory and reload plugin tools. Admin only."),
+        tool_obj_full("glob_files", "Find files by glob pattern (** supported) under a directory.",
+            json!({"pattern": s, "path": s, "max_results": i}), json!(["pattern"])),
+        tool_obj_full("git_status", "git status -b --porcelain in a directory (structured).",
+            json!({"path": s}), json!([])),
+        tool_obj_full("git_diff", "git diff (optionally --cached / --stat) in a directory.",
+            json!({"path": s, "staged": b, "stat": b}), json!([])),
+        tool_obj_full("git_log", "git log --oneline in a directory.",
+            json!({"path": s, "limit": i}), json!([])),
+        tool_obj_full("apply_patch", "Apply a unified diff (git apply --check first, then apply). Admin only.",
+            json!({"patch": s, "path": s, "strip": i, "timeout_sec": i}), json!(["patch"])),
+        tool_obj_full("todo_write", "Replace the agent todo list (persisted in the bridge data dir).",
+            json!({"todos": {"type": "array", "items": o}}), json!(["todos"])),
+        tool_obj("todo_read", "Read the persisted agent todo list."),
         tool_obj("chrome_snapshot", "Browser control - unavailable on Android/Termux host in bridge v3."),
         tool_obj("mac_see", "macOS desktop control - unavailable on Android/Termux host in bridge v3."),
     ]
@@ -1710,6 +1924,8 @@ WORKING PATTERNS THAT MATTER
 - After every write_file/file_put, verify: read_file back, file_stat, or hash_file (sha256).
 - Before assuming a program exists, check tool_which / doctor. Prefer doctor at session start.
 - Prefer native tools over bash for file ops (read_file/write_file/edit_file/search_files).
+- Native coding workflow: glob_files to find files, git_status/git_diff before editing,
+  apply_patch for unified diffs, todo_write/todo_read to track multi-step work.
 
 SAFETY — HARD RULES (the bridge enforces several; never try to circumvent them)
 - No su / sudo / root / reboot / fastboot. No writes to /system, /vendor, /proc, /sys, /dev.
@@ -1896,6 +2112,7 @@ fn handle(mut req: Request) {
                 Err(e) => respond_err(req, e.status, &e.msg),
             }
         }
+        ("GET", "/mcp") => respond_err(req, 405, "MCP streamable HTTP is POST-only on this bridge (no SSE stream)"),
         ("POST", "/call") | ("POST", "/exec") | ("POST", "/mcp") => {
             let route2 = route.clone();
             let body = match read_body(&mut req, cfg().max_call_mb) {
@@ -2006,9 +2223,14 @@ fn handle_mcp(req: Request, body: Value, scope: &str) {
         "initialize" => {
             let pv = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-03-26");
             reply(req, json!({"protocolVersion": pv, "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "arena-bridge-rust", "version": VERSION}}))
+                              "serverInfo": {"name": "arena-bridge-rust", "version": VERSION},
+                              "instructions": prompt_text()}))
         }
         "ping" => reply(req, json!({})),
+        "prompts/list" => reply(req, json!({"prompts": []})),
+        "resources/list" => reply(req, json!({"resources": []})),
+        "resources/templates/list" => reply(req, json!({"resourceTemplates": []})),
+        "logging/setLevel" => reply(req, json!({})),
         "tools/list" => reply(req, json!({"tools": catalog()})),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();

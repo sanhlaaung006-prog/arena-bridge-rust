@@ -2,10 +2,25 @@
 # Arena Bridge v3 (Rust) — one-command start. Idempotent: safe to run anytime.
 # Starts bridge + tunnel only if not already running, fixes tunnel.pid, prints public URL.
 set -u
-BIN="$HOME/.arena-bridge-rust/target/release/arena-bridge-rust"
-CFG="$HOME/.arena-bridge-v2/config.json"
-V2="$HOME/.arena-bridge-v2"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$SCRIPT_DIR/target/release/arena-bridge-rust" ]; then
+    BIN="$SCRIPT_DIR/target/release/arena-bridge-rust"
+elif [ -x "$HOME/.arena-bridge-rust/target/release/arena-bridge-rust" ]; then
+    BIN="$HOME/.arena-bridge-rust/target/release/arena-bridge-rust"
+elif command -v arena-bridge >/dev/null 2>&1; then
+    BIN="$(command -v arena-bridge)"
+else
+    BIN="$SCRIPT_DIR/target/release/arena-bridge-rust"
+fi
+if [ ! -x "$BIN" ]; then
+    echo "Bridge binary not found: $BIN"
+    echo "Build it first: (cd \"$SCRIPT_DIR\" && cargo build --release)  — or run ./install.sh"
+    exit 1
+fi
+CFG="${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}"
+V2="$(dirname "$CFG")"
 TLOG="$V2/tunnel-rust.log"
+mkdir -p "$V2"
 
 find_tunnel_pid() {
 python3 - <<'PYEOF'
@@ -28,7 +43,7 @@ PYEOF
 if curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; then
     echo "Bridge: already running."
 else
-    setsid nohup "$BIN" --config "$CFG" > "$HOME/.arena-bridge-rust/rust-live.log" 2>&1 &
+    setsid nohup "$BIN" --config "$CFG" > "$V2/rust-live.log" 2>&1 &
     sleep 2
     echo "Bridge: started."
 fi
@@ -36,11 +51,13 @@ fi
 TPID=$(find_tunnel_pid)
 if [ -n "$TPID" ]; then
     echo "Tunnel: already running (pid $TPID)."
-else
+elif command -v cloudflared >/dev/null 2>&1; then
     setsid nohup cloudflared tunnel --url http://127.0.0.1:8788 > "$TLOG" 2>&1 &
     sleep 7
     TPID=$(find_tunnel_pid)
     echo "Tunnel: started (pid $TPID)."
+else
+    echo "Tunnel: cloudflared not found — local-only mode (install cloudflared for a public URL)."
 fi
 SUP_DIR="$HOME/.arena-bridge-supervisor"
 SUP_PID="$(cat "$SUP_DIR/supervisor.pid" 2>/dev/null || true)"

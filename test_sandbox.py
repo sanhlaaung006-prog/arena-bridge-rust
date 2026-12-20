@@ -122,6 +122,26 @@ def main():
         s, r = call("port_list", {"limit": 500}, RO)
         ports = r.get("result", {}).get("ports", [])
         check("port_list has server", s == 200 and any(p.get("local_port") == 8798 for p in ports), f"{s} n={len(ports)}")
+        # --- agent-native coding tools (glob/git/patch/todo) ---
+        s, r = call("glob_files", {"pattern": "**/*.txt", "path": ROOT}, RO)
+        gmatches = r.get("result", {}).get("matches", [])
+        check("glob_files", s == 200 and any(m.get("relative") == "a.txt" for m in gmatches), json.dumps(r)[:150])
+        s, r = call("git_status", {"path": ROOT}, RO)
+        check("git_status non-repo structured", s == 200 and r.get("result", {}).get("ok") is False, json.dumps(r)[:150])
+        s, r = call("todo_write", {"todos": [{"content": "first task", "status": "in_progress"},
+                                              {"content": "second task"}]}, ADMIN)
+        check("todo_write", s == 200 and r.get("result", {}).get("count") == 2, json.dumps(r)[:150])
+        s, r = call("todo_read", {}, RO)
+        check("todo_read readonly", s == 200 and len(r.get("result", {}).get("todos", [])) == 2, json.dumps(r)[:150])
+        with open(f"{ROOT}/patch_target.txt", "w") as f:
+            f.write("one\ntwo\n")
+        patch = ("--- a/patch_target.txt\n+++ b/patch_target.txt\n@@ -1,2 +1,2 @@\n"
+                 " one\n-two\n+TWO\n")
+        s, r = call("apply_patch", {"patch": patch, "path": ROOT}, ADMIN)
+        patched = open(f"{ROOT}/patch_target.txt").read()
+        check("apply_patch", s == 200 and "TWO" in patched, f"{s} {json.dumps(r)[:150]}")
+        s, r = call("read_file", {"path": f"{ROOT}/a.txt", "limit": 2}, RO)
+        check("read_file numbered_content", s == 200 and "1|" in r.get("result", {}).get("numbered_content", ""), json.dumps(r)[:150])
         s, r = call("plugins_list", {}, RO)
         check("plugins_list", s == 200 and any(p.get("name") == "echo_test" for p in r.get("result", {}).get("plugins", [])),
               json.dumps(r)[:150])
@@ -183,6 +203,12 @@ def main():
         check("MCP initialize", s == 200 and "result" in b, f"{s} {b[:120]}")
         s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "sysinfo", "arguments": {}}})
         check("MCP tools/call sysinfo", s == 200 and "MemTotal" not in b or s == 200, f"{s} {b[:150]}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 3, "method": "prompts/list"})
+        check("MCP prompts/list empty", s == 200 and '"prompts":[]' in b, f"{s} {b[:120]}")
+        s, b, _ = req("POST", "/mcp", RO, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+        check("MCP resources/list empty", s == 200 and '"resources":[]' in b, f"{s} {b[:120]}")
+        s, b, _ = req("GET", "/mcp", ADMIN)
+        check("MCP GET 405 post-only", s == 405, f"{s} {b[:100]}")
         # pidfile
         check("pidfile written", os.path.exists(f"{ROOT}/bridge.pid"))
         # audit: tokens must not appear

@@ -12,7 +12,7 @@ No runtime dependencies: one static-ish binary, ~1–2 MB.
 
 ## Features
 
-- **75 built-in tools** (`GET /tools` is the source of truth) plus **plugins**
+- **82 built-in tools plus plugins** (`GET /tools` is the source of truth) plus **plugins**
 - **Plugins**: drop a JSON manifest + command into the plugins dir and it
   becomes a live tool — [`docs/PLUGINS.md`](docs/PLUGINS.md)
 - **Agent prompt endpoint**: `GET /prompt` returns a complete briefing an
@@ -34,12 +34,22 @@ No runtime dependencies: one static-ish binary, ~1–2 MB.
 ```bash
 git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git
 cd arena-bridge-rust
+./run.sh          # builds if needed, creates config + token on first run, serves (Ctrl+C stops)
+```
+
+…or install commands on your PATH and start it like a service:
+
+```bash
+./install.sh            # builds + installs `arena-bridge` and `start-rust-bridge`
+start-rust-bridge       # one-command start, default config, foreground
+```
+
+Manual equivalent (what the scripts do for you):
+
+```bash
 cargo build --release
-
 mkdir -p ~/.arena-bridge-v2
-cp config.example.json ~/.arena-bridge-v2/config.json
-# edit allowed_write_roots / port for your machine
-
+cp config.example.json ~/.arena-bridge-v2/config.json   # edit allowed_write_roots / port
 ./target/release/arena-bridge-rust --config ~/.arena-bridge-v2/config.json
 ```
 
@@ -123,7 +133,22 @@ in `~/.arena-bridge-supervisor/`.
 On MIUI/Xiaomi: set Termux battery to **Unrestricted** and lock it in
 Recents, or Android will kill the bridge in the background.
 
-## MCP
+## MCP — for any MCP-capable agent host
+
+The bridge is an MCP Streamable-HTTP server at `POST /mcp`: `tools/list`
+exposes every built-in tool plus plugins, and `initialize` returns the
+agent-prompt `instructions`. Point any MCP host (Arena-style agents,
+coding assistants, custom SDK agents) at it with an HTTP server entry and
+the `Authorization: Bearer …` header — full guide, generic JSON config,
+and read-only-token recommendations:
+[`docs/MCP.md`](docs/MCP.md).
+
+Native agent capabilities built into the bridge itself (no host-specific
+client needed): `glob_files`, `git_status`/`git_diff`/`git_log`,
+`apply_patch` (check-then-apply unified diffs), `todo_write`/`todo_read`
+(persisted task lists), numbered `read_file` output, background processes.
+
+Manual MCP check:
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
