@@ -1,27 +1,34 @@
 #!/bin/bash
 # Arena Bridge — upgrade THIS device (Android/Termux) to v3.2.0-rust.1
 #
-# Run from the repo checkout on the phone:
-#   cd ~/.arena-bridge-rust && bash upgrade-phone.sh
+# Recommended on the phone (the install dir may be a synced copy, not a
+# git checkout — a fresh clone anywhere works):
+#   git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git ~/bridge-32
+#   cd ~/bridge-32 && bash upgrade-phone.sh
 #
 # What it does:
-#   1. backs up the current binary (arena-bridge-rust.bak-<timestamp>)
-#   2. builds the new version (retries without LTO on low-memory phones)
+#   1. builds v3.2.0 in this checkout (retries without LTO on low-memory phones)
+#   2. backs up the currently installed binary
+#      (~/.arena-bridge-rust/target/release/arena-bridge-rust.bak-<timestamp>)
 #   3. self-tests the new binary on spare port 8799 (version check)
-#   4. restarts bridge + tunnel via start-bridge.sh
+#   4. installs the new binary + fresh start-bridge.sh into
+#      ~/.arena-bridge-rust (config and tokens in ~/.arena-bridge-v2 are
+#      untouched), restarts bridge + tunnel
 #   5. verifies /health version + tool count (96+), else ROLLS BACK
 #   6. installs the example skills (existing ones are kept) and prints
 #      the new public URL (tunnel restarts change the URL)
 #
 # The admin token is read from ~/.arena-bridge-v2/token.txt on-device
-# only and is never printed or sent anywhere. Config is preserved.
+# only and is never printed or sent anywhere.
 set -u
 cd "$(cd "$(dirname "$0")" && pwd)" || exit 1
 
 EXPECTED="3.2.0-rust.1"
 CFG="${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}"
 V2="$(dirname "$CFG")"
+INSTALL_DIR="${BRIDGE_INSTALL_DIR:-$HOME/.arena-bridge-rust}"
 BIN="target/release/arena-bridge-rust"
+CANON="$INSTALL_DIR/target/release/arena-bridge-rust"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 step() { echo; echo "==> $*"; }
@@ -32,30 +39,27 @@ command -v python3 >/dev/null 2>&1 || fail "python3 not found — run: pkg insta
 [ -f "$CFG" ] || fail "config not found: $CFG"
 [ -f "$V2/token.txt" ] || fail "token.txt not found in $V2 (bridge state dir)"
 
-step "Updating source"
-if ! git pull --ff-only 2>/dev/null; then
-  echo "    (plain pull failed — stashing local changes, then pulling)"
-  git -c user.name=bridge-upgrade -c user.email=bridge@localhost \
-      stash push -m "pre-upgrade auto-stash" >/dev/null 2>&1 || true
-  git pull --ff-only || echo "    (pull still failing — continuing with local source; version check next)"
+step "Updating source (if this is a git checkout)"
+if [ -d .git ]; then
+  if ! git pull --ff-only 2>/dev/null; then
+    echo "    (plain pull failed — stashing local changes, then pulling)"
+    git -c user.name=bridge-upgrade -c user.email=bridge@localhost \
+        stash push -m "pre-upgrade auto-stash" >/dev/null 2>&1 || true
+    git pull --ff-only || echo "    (pull still failing — continuing with local source; version check next)"
+  fi
+else
+  echo "    (not a git checkout — using the source as-is; version check next)"
 fi
 
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 echo "    source version: $VER"
-[ "$VER" = "3.2.0" ] || fail "this checkout is not v3.2.0 (found '$VER') — check 'git status' / pull, then retry"
-
-step "Backing up current binary"
-BAK=""
-if [ -x "$BIN" ]; then
-  BAK="$BIN.bak-$(date +%Y%m%d-%H%M%S)"
-  cp "$BIN" "$BAK" && echo "    backup: $BAK"
-fi
+[ "$VER" = "3.2.0" ] || fail "source is not v3.2.0 (found '$VER') — clone the repo fresh (see header) and retry"
 
 step "Building v3.2.0 (can take a few minutes on a phone)"
 if ! cargo build --release; then
   echo "    normal build failed — retrying without LTO (low-memory mode)"
   CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release \
-    || fail "build failed twice — phone bridge unchanged (nothing restarted yet)"
+    || fail "build failed — phone bridge unchanged (nothing restarted or replaced yet)"
 fi
 [ -x "$BIN" ] || fail "binary missing after build: $BIN"
 
@@ -74,13 +78,30 @@ echo "    test health: $TESTHEALTH"
 echo "$TESTHEALTH" | grep -q "\"version\":\"$EXPECTED\"" \
   || fail "self-test failed (expected version $EXPECTED) — phone bridge unchanged"
 
+step "Backing up + installing into $INSTALL_DIR"
+mkdir -p "$INSTALL_DIR/target/release"
+BAK=""
+if [ -x "$CANON" ]; then
+  BAK="$CANON.bak-$(date +%Y%m%d-%H%M%S)"
+  cp "$CANON" "$BAK" && echo "    backup of old binary: $BAK"
+fi
+SAME_DIR=0
+case "$PWD" in "$INSTALL_DIR") SAME_DIR=1 ;; esac
+if [ "$SAME_DIR" -eq 0 ]; then
+  cp "$BIN" "$CANON" && chmod +x "$CANON" && echo "    installed: $CANON"
+else
+  echo "    (running from the install dir — binary already in place)"
+fi
+cp start-bridge.sh "$INSTALL_DIR/start-bridge.sh" 2>/dev/null && echo "    refreshed: $INSTALL_DIR/start-bridge.sh" || true
+cp upgrade-phone.sh "$INSTALL_DIR/upgrade-phone.sh" 2>/dev/null || true
+
 rollback() {
   echo "ROLLBACK: restoring previous binary and restarting it..."
-  [ -n "$BAK" ] && [ -f "$BAK" ] && cp "$BAK" "$BIN"
+  if [ -n "$BAK" ] && [ -f "$BAK" ]; then cp "$BAK" "$CANON"; fi
   if [ -f "$V2/bridge.pid" ]; then kill "$(cat "$V2/bridge.pid")" 2>/dev/null || true; fi
   if [ -f "$V2/tunnel.pid" ]; then kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || true; fi
   sleep 2
-  bash start-bridge.sh
+  bash "$INSTALL_DIR/start-bridge.sh"
 }
 
 step "Restarting bridge + tunnel (public URL will change)"
@@ -92,7 +113,7 @@ if curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; 
   command -v pkill >/dev/null 2>&1 && pkill -f 'arena-bridge-rust' || true
   sleep 2
 fi
-bash start-bridge.sh
+bash "$INSTALL_DIR/start-bridge.sh"
 
 step "Verifying upgraded bridge"
 HEALTH="$(curl -s -m 10 http://127.0.0.1:8788/health || true)"
@@ -136,9 +157,10 @@ echo "Local:  http://127.0.0.1:8788/health"
 if [ -n "$URL" ]; then
   echo "Public: $URL"
 else
-  echo "Public: (no tunnel URL found — run: bash start-bridge.sh)"
+  echo "Public: (no tunnel URL found — run: bash $INSTALL_DIR/start-bridge.sh)"
 fi
 echo "Tools:  $COUNT"
 echo "================================================================"
 echo "Send the Public URL above to your agent."
 if [ -n "$BAK" ]; then echo "Previous binary backup: $BAK"; fi
+if [ "$SAME_DIR" -eq 0 ]; then echo "This clone folder can be deleted later (binary lives in $INSTALL_DIR)."; fi

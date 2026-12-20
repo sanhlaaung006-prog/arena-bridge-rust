@@ -237,13 +237,16 @@ cargo build --release
 # restart the bridge (and tunnel) with your usual method
 ```
 
-On the phone, one command does the whole upgrade on-device (backup,
-build, self-test on a spare port, restart, verify version + tool count,
-automatic rollback to the previous binary if verification fails, example
-skills installed, new public URL printed):
+On the phone, one script does the whole upgrade on-device (build,
+self-test on a spare port, backup + install into
+`~/.arena-bridge-rust`, restart, verify version + tool count, automatic
+rollback to the previous binary if verification fails, example skills
+installed, new public URL printed). It works whether the install dir is
+a git checkout or a plain synced copy — clone fresh anywhere:
 
 ```bash
-cd ~/.arena-bridge-rust && git pull --ff-only && bash upgrade-phone.sh
+git clone https://github.com/sanhlaaung006-prog/arena-bridge-rust.git ~/bridge-32
+cd ~/bridge-32 && bash upgrade-phone.sh
 ```
 
 The upgrade script reads the admin token from
