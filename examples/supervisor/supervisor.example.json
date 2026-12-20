@@ -1,0 +1,9 @@
+{
+  "adb_target": "192.168.1.100:5555",
+  "restart_bridge_cmd": ["bash", "/path/to/start-bridge.sh"],
+  "restart_tunnel_cmd": ["bash", "/path/to/start-bridge.sh"],
+  "health_fail_threshold": 3,
+  "thermal_pause_c": 45.0,
+  "min_mem_available_pct": 10,
+  "loop_interval_sec": 60
+}

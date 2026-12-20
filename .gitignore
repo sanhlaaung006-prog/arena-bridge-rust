@@ -1,0 +1,22 @@
+# build artifacts
+/target
+
+# runtime state (never publish)
+config.json
+token.txt
+token_readonly.txt
+state.json
+bridge.pid
+tunnel.pid
+audit*.jsonl*
+processes/
+trash/
+*.log
+STOP
+.env
+
+# local operator scripts (not part of the public package)
+/kill_switch.sh
+/phone_test_rust.sh
+/repair_and_setup.sh
+/upload_phone.py

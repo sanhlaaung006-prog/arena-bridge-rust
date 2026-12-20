@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build (release)
+        run: cargo build --release
+      - name: Integration tests
+        run: python3 test_sandbox.py
+      - name: Clippy (informational)
+        continue-on-error: true
+        run: cargo clippy --release -- -D warnings

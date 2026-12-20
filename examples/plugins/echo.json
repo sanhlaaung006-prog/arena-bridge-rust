@@ -1,0 +1,12 @@
+{
+  "name": "echo_test",
+  "description": "Example plugin: echoes back the arguments it received.",
+  "command": ["python3", "echo.py"],
+  "scope": "read",
+  "timeout_sec": 10,
+  "input_schema": {
+    "type": "object",
+    "properties": {"hello": {"type": "string"}},
+    "additionalProperties": true
+  }
+}

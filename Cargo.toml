@@ -1,0 +1,16 @@
+[package]
+name = "arena-bridge-rust"
+version = "3.1.0"
+edition = "2021"
+
+[dependencies]
+serde = "1.0"
+serde_json = "1.0"
+tiny_http = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
