@@ -66,14 +66,19 @@ Then paste the guide block to your agent (step 3 of the 30-second version) and t
 
 > ⚠️ The guide block contains your admin token — a password for your phone. Paste it **only** into your own agent's chat. Never post it in public, a group chat, or a shared screenshot.
 
-Everyday phone commands:
+Everyday use is ONE command — it starts everything, **verifies the tunnel with a real probe** (never trusts an old pid or address), restarts it automatically if it died, and always ends by printing the full copy-paste block:
 
 ```bash
-bash ~/.arena-bridge-rust/start-bridge.sh   # start everything (safe to run anytime)
-bash ~/.arena-bridge-rust/show-guide.sh     # print the guide block again
+bash ~/.arena-bridge-rust/start-bridge.sh            # start + verify/heal + print the block
+bash ~/.arena-bridge-rust/start-bridge.sh --guide    # just print the block again
+bash ~/.arena-bridge-rust/start-bridge.sh --force-heal   # force a fresh web address
 ```
 
-Phone tips: set Termux battery to **Unrestricted** and lock it in Recents (especially on Xiaomi), or Android may kill it in the background. The web address changes whenever the tunnel restarts — the current one is always saved in `~/.arena-bridge-v2/public-url.txt`.
+So connecting takes: **run one command → paste the block it prints to your agent → done.** If the web address ever dies, the next run detects it (live health check), restarts the tunnel, and prints a fresh block.
+
+Agent-assisted setup: an already-connected agent can re-connect with zero pasting — run the start command with `GUIDE_CALLBACK_URL=<your agent's inbox URL>` and the block is POSTed straight to it.
+
+Phone tips: set Termux battery to **Unrestricted** and lock it in Recents (especially on Xiaomi), or Android may kill it in the background. The current verified address is always saved in `~/.arena-bridge-v2/public-url.txt` (and `AGENT-GUIDE.txt` holds the full block, mode 0600).
 
 <details>
 <summary>Manual install (exactly what the one-liner does)</summary>
@@ -155,7 +160,7 @@ Your config lives on your device at `~/.arena-bridge-v2/config.json` (every key 
 
 | Problem | Fix |
 |---|---|
-| Web address stopped working | Tunnels die on restart — read the new address from `~/.arena-bridge-v2/public-url.txt`, or run `bash ~/.arena-bridge-rust/start-bridge.sh` |
+| Web address stopped working | Tunnels die on restart — just run `bash ~/.arena-bridge-rust/start-bridge.sh`: it health-checks the old address, restarts the tunnel if dead, and prints a fresh paste block |
 | Agent only sees some tools | Connect with `/mcp?profile=core`; the agent finds the rest via `catalog_search` |
 | A connector says "not configured" | By design — add its keys ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)), install its app (ffmpeg/curl/openssl), then run `doctor` |
 | Build gets killed on the phone | Low-memory build: `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release` |
@@ -181,7 +186,8 @@ Repository layout:
 src/main.rs          the whole bridge (tools, HTTP, MCP, plugins engine)
 config.example.json  starter config
 run.sh / install.sh  computer runners
-start-bridge.sh      phone starter: bridge + tunnel (+ supervisor)
+bridge-common.sh     shared logic: live tunnel health probe, auto-heal, guide block
+start-bridge.sh      phone starter: bridge + verified tunnel (+ supervisor) + block
 install-phone.sh     one-paste Termux installer
 show-guide.sh        prints the copy-paste agent guide block
 upgrade-phone.sh     in-place phone upgrade with backup/rollback

@@ -1,64 +1,85 @@
 #!/bin/bash
-# Arena Bridge v3 (Rust) — one-command start. Idempotent: safe to run anytime.
-# Starts bridge + tunnel only if not already running, fixes tunnel.pid, prints public URL.
+# Arena Bridge — ONE command that does everything:
+#
+#   bash start-bridge.sh            start (if needed), verify/heal the tunnel,
+#                                   print the copy-paste agent block
+#   bash start-bridge.sh --guide    just print the block again
+#   bash start-bridge.sh --force-heal   kill a stale tunnel and get a fresh URL
+#
+# Idempotent: safe to run any time. Never trusts pids or old logs — it PROBES
+# the public URL before believing the tunnel works.
+#
+# Agent-assisted setup: if GUIDE_CALLBACK_URL is set, the connection block is
+# also POSTed to that URL (so an already-connected agent can re-connect by
+# itself after a tunnel change — no pasting needed).
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -x "$SCRIPT_DIR/target/release/arena-bridge-rust" ]; then
-    BIN="$SCRIPT_DIR/target/release/arena-bridge-rust"
-elif [ -x "$HOME/.arena-bridge-rust/target/release/arena-bridge-rust" ]; then
-    BIN="$HOME/.arena-bridge-rust/target/release/arena-bridge-rust"
-elif command -v arena-bridge >/dev/null 2>&1; then
-    BIN="$(command -v arena-bridge)"
-else
-    BIN="$SCRIPT_DIR/target/release/arena-bridge-rust"
-fi
-if [ ! -x "$BIN" ]; then
-    echo "Bridge binary not found: $BIN"
-    echo "Build it first: (cd \"$SCRIPT_DIR\" && cargo build --release)  — or run ./install.sh"
+
+# shared logic lives in bridge-common.sh — next to this script, or in the repo
+for candidate in "$SCRIPT_DIR/bridge-common.sh" "$HOME/.arena-bridge-rust/bridge-common.sh"; do
+    [ -f "$candidate" ] && { . "$candidate"; break; }
+done
+if ! type ensure_tunnel >/dev/null 2>&1; then
+    echo "ERROR: bridge-common.sh not found next to start-bridge.sh — re-run install-phone.sh" >&2
     exit 1
 fi
-CFG="${ARENA_BRIDGE_CONFIG:-$HOME/.arena-bridge-v2/config.json}"
-V2="$(dirname "$CFG")"
-TLOG="$V2/tunnel-rust.log"
-mkdir -p "$V2"
 
-find_tunnel_pid() {
-python3 - <<'PYEOF'
-import os
-found = ""
-for pid in os.listdir("/proc"):
-    if not pid.isdigit():
-        continue
-    try:
-        if open("/proc/" + pid + "/comm").read().strip() != "cloudflared":
-            continue
-        if b"8788" in open("/proc/" + pid + "/cmdline", "rb").read():
-            found = pid
-    except Exception:
-        pass
-print(found)
-PYEOF
-}
+MODE="start"
+case "${1:-}" in
+    --guide) MODE="guide" ;;
+    --force-heal) MODE="heal" ;;
+    "") ;;
+    *) echo "usage: bash start-bridge.sh [--guide|--force-heal]" >&2; exit 2 ;;
+esac
 
-if curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; then
+# ---- find the bridge binary ----
+BIN=""
+for candidate in \
+    "$SCRIPT_DIR/target/release/arena-bridge-rust" \
+    "$HOME/.arena-bridge-rust/target/release/arena-bridge-rust" \
+    "$HOME/bridge-33/target/release/arena-bridge-rust"; do
+    [ -x "$candidate" ] && { BIN="$candidate"; break; }
+done
+[ -n "$BIN" ] || BIN="$(command -v arena-bridge 2>/dev/null || true)"
+if [ -z "$BIN" ]; then
+    echo "Bridge binary not found — build it first: (cd repo && cargo build --release)" >&2
+    [ "$MODE" = "guide" ] || exit 1
+fi
+
+if [ "$MODE" = "guide" ]; then
+    print_guide_block
+    exit 0
+fi
+
+# ---- 1) bridge process ----
+if bridge_local_ok; then
     echo "Bridge: already running."
 else
     setsid nohup "$BIN" --config "$CFG" > "$V2/rust-live.log" 2>&1 &
-    sleep 2
-    echo "Bridge: started."
+    for _ in 1 2 3 4 5; do
+        sleep 1
+        bridge_local_ok && break
+    done
+    if bridge_local_ok; then
+        echo "Bridge: started."
+    else
+        echo "Bridge: FAILED to start — see $V2/rust-live.log" >&2
+    fi
 fi
 
-TPID=$(find_tunnel_pid)
-if [ -n "$TPID" ]; then
-    echo "Tunnel: already running (pid $TPID)."
-elif command -v cloudflared >/dev/null 2>&1; then
-    setsid nohup cloudflared tunnel --url http://127.0.0.1:8788 > "$TLOG" 2>&1 &
-    sleep 7
-    TPID=$(find_tunnel_pid)
-    echo "Tunnel: started (pid $TPID)."
-else
-    echo "Tunnel: cloudflared not found — local-only mode (install cloudflared for a public URL)."
+# ---- 2) tunnel: verify for real; heal only if broken ----
+if [ "$MODE" = "heal" ]; then
+    echo "heal: forced tunnel restart requested" >&2
+    kill_tunnel_pids
 fi
+TUNNEL_STATE="$(ensure_tunnel)"
+case "$TUNNEL_STATE" in
+    VERIFIED*)   echo "Tunnel: running and verified — ${TUNNEL_STATE#VERIFIED }" ;;
+    RESTARTED*)  echo "Tunnel: was dead — restarted. New URL: ${TUNNEL_STATE#RESTARTED }" ;;
+    *)           echo "Tunnel: no public URL (cloudflared missing or still connecting) — local-only mode." ;;
+esac
+
+# ---- 3) supervisor (optional) ----
 SUP_DIR="$HOME/.arena-bridge-supervisor"
 SUP_PID="$(cat "$SUP_DIR/supervisor.pid" 2>/dev/null || true)"
 if [ -n "$SUP_PID" ] && [ -f "/proc/$SUP_PID/comm" ]; then
@@ -67,15 +88,19 @@ elif [ -f "$SUP_DIR/supervisor.py" ]; then
     rm -f "$SUP_DIR/supervisor.pid"
     setsid nohup python3 "$SUP_DIR/supervisor.py" --loop 60 --apply >> "$SUP_DIR/supervisor-live.log" 2>&1 &
     echo "Supervisor: started."
-else
-    echo "Supervisor: not installed (optional — see examples/supervisor/)."
 fi
-[ -n "$TPID" ] && echo "$TPID" > "$V2/tunnel.pid"
 
-URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | head -n 1)
-echo "Local health: $(curl -s -m 5 http://127.0.0.1:8788/health)"
-echo "Public URL:   $URL"
-[ -n "$URL" ] && echo "$URL" > "$V2/public-url.txt"
-if [ -f "$SCRIPT_DIR/show-guide.sh" ]; then
-    echo "Agent guide (copy-paste block with URL + token):  bash $SCRIPT_DIR/show-guide.sh"
+echo "Local health: $(curl -s -m 5 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+echo
+
+# ---- 4) the block: ALWAYS print it — this is the whole point ----
+print_guide_block | tee "$V2/AGENT-GUIDE.txt" >/dev/null
+print_guide_block
+
+# ---- 5) optional: hand the block to an already-connected agent ----
+if [ -n "${GUIDE_CALLBACK_URL:-}" ]; then
+    curl -s -m 15 -X POST -H 'Content-Type: text/plain' \
+        --data-binary @"$V2/AGENT-GUIDE.txt" "$GUIDE_CALLBACK_URL" >/dev/null 2>&1 \
+        && echo "Guide block sent to agent callback." \
+        || echo "Guide block callback failed (block printed above anyway)." >&2
 fi

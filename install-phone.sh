@@ -115,9 +115,22 @@ case "$SRC" in "$INSTALL_DIR") SAME_DIR=1 ;; esac
 if [ "$SAME_DIR" -eq 0 ]; then
   cp "$BIN" "$CANON" && chmod +x "$CANON" && echo "    installed binary"
 fi
-for f in start-bridge.sh show-guide.sh install-phone.sh upgrade-phone.sh; do
-  cp "$f" "$INSTALL_DIR/$f" 2>/dev/null && chmod +x "$INSTALL_DIR/$f" || true
+MISSING=""
+for f in bridge-common.sh start-bridge.sh show-guide.sh start-rust-bridge.sh install-phone.sh upgrade-phone.sh; do
+  if [ -f "$f" ]; then
+    if ! cp "$f" "$INSTALL_DIR/$f" 2>/dev/null; then
+      echo "    ERROR: could not copy $f to $INSTALL_DIR" >&2; MISSING="$MISSING $f"
+    else
+      chmod +x "$INSTALL_DIR/$f" 2>/dev/null || true
+    fi
+  else
+    echo "    ERROR: $f missing from the repo checkout — clone is incomplete" >&2; MISSING="$MISSING $f"
+  fi
 done
+if [ -n "$MISSING" ]; then
+  echo "    INSTALL PROBLEM — missing scripts:$MISSING" >&2
+  echo "    The guide block needs ALL of them. Re-clone and re-run install-phone.sh." >&2
+fi
 mkdir -p "$INSTALL_DIR/examples"
 cp -r examples/. "$INSTALL_DIR/examples/" 2>/dev/null || true
 echo "    installed start/guide scripts + examples"

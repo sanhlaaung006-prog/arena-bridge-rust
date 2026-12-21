@@ -35,6 +35,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo .)"
 SELF="$SCRIPT_DIR/$(basename "$0")"
 LOG="$V2/rust-live.log"
 TLOG="$V2/tunnel-rust.log"
+# shared, health-verified tunnel + guide logic (optional on old installs)
+for _cb in "$SCRIPT_DIR/bridge-common.sh" "$HOME/.arena-bridge-rust/bridge-common.sh"; do
+  [ -f "$_cb" ] && { . "$_cb"; break; }
+done
 LOCK="$V2/.start-rust-bridge.lock"
 PORT=8788
 
@@ -225,7 +229,7 @@ PYEOF
 
 current_url() {
   if [ -f "$V2/public-url.txt" ]; then cat "$V2/public-url.txt" 2>/dev/null; return; fi
-  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | head -1
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | tail -1
 }
 
 heal_tunnel() {
@@ -261,7 +265,20 @@ heal_tunnel() {
   if [ "${#tpids[@]}" -eq 1 ]; then
     echo "${tpids[0]}" > "$V2/tunnel.pid" 2>/dev/null || true
     url="$(current_url)"
-    [ -n "$url" ] && { echo "$url" > "$V2/public-url.txt" 2>/dev/null || true; say "tunnel: running (pid ${tpids[0]}) $url"; }
+    if [ -n "$url" ] && type tunnel_url_healthy >/dev/null 2>&1 && tunnel_url_healthy "$url"; then
+      echo "$url" > "$V2/public-url.txt" 2>/dev/null || true
+      say "tunnel: running AND verified $url"
+    elif type ensure_tunnel >/dev/null 2>&1; then
+      say "tunnel: pid alive but URL is NOT serving — restarting cloudflared"
+      kill_pids "${tpids[@]}"
+      local st=""; st="$(ensure_tunnel)"
+      case "$st" in
+        VERIFIED*|RESTARTED*) say "tunnel: verified ${st#* }" ;;
+        *) say "tunnel: no public URL yet — run again in a minute (or install cloudflared)" ;;
+      esac
+    else
+      [ -n "$url" ] && { echo "$url" > "$V2/public-url.txt" 2>/dev/null || true; say "tunnel: running (pid ${tpids[0]}) $url (UNVERIFIED — bridge-common.sh missing)"; }
+    fi
   fi
 }
 
