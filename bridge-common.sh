@@ -31,7 +31,7 @@ current_tunnel_urls() {
     {
         grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | tail -n 3 | tac
         cat "$V2/public-url.txt" 2>/dev/null
-    } | awk 'NF && !seen[$0]++'
+    } | awk 'NF && !seen[$0]++' | grep -vE '^https://(api|www|status|developers)\.'
 }
 
 find_tunnel_pids() {
@@ -108,6 +108,10 @@ print_guide_block() {
     token="$(cat "$V2/token.txt" 2>/dev/null || true)"
     rotoken="$(cat "$V2/token_readonly.txt" 2>/dev/null || true)"
     url="$(cat "$V2/public-url.txt" 2>/dev/null || true)"
+    if [ -n "$url" ] && ! tunnel_url_healthy "$url"; then
+        echo "WARNING: saved URL is not answering right now — the block below may be stale." >&2
+        echo "         Re-run: bash start-bridge.sh   (it heals the tunnel and prints a fresh block)" >&2
+    fi
     health="$(curl -s -m 5 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
     ver="$(printf '%s' "$health" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
     ver="${ver:-3.3.0-rust.1}"
