@@ -119,7 +119,7 @@ if [ -f "$V2/tunnel.pid" ]; then kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || t
 sleep 2
 if curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; then
   echo "    old bridge still responding — stopping it by name"
-  command -v pkill >/dev/null 2>&1 && pkill -f 'arena-bridge-rust' || true
+  command -v pkill >/dev/null 2>&1 && pkill -f 'target/release/arena-bridge-rust' || true
   sleep 2
 fi
 bash "$INSTALL_DIR/start-bridge.sh"

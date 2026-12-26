@@ -104,6 +104,22 @@ BIN="target/release/arena-bridge-rust"
 echo "    built OK"
 
 # ------------------------------------------------------------- install bits
+install_bin() { # $1=src  -- write temp + atomic mv (cp over a RUNNING binary fails: "Text file busy")
+  local src="$1" tmp="$CANON.new.$$"
+  cp "$src" "$tmp" || return 1
+  chmod +x "$tmp" || return 1
+  mv -f "$tmp" "$CANON" || { rm -f "$tmp"; return 1; }
+  return 0
+}
+stop_running_bridge() { # stop bridge+tunnel so the binary is no longer busy
+  [ -f "$V2/bridge.pid" ] && kill "$(cat "$V2/bridge.pid")" 2>/dev/null || true
+  [ -f "$V2/tunnel.pid" ] && kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || true
+  command -v pkill >/dev/null 2>&1 && pkill -f 'target/release/arena-bridge-rust' 2>/dev/null || true
+  sleep 1
+  return 0
+}
+step "Stopping any running bridge (needed to replace the binary)"
+stop_running_bridge
 step "Installing into $INSTALL_DIR"
 BAK=""
 if [ -x "$CANON" ]; then
@@ -113,7 +129,7 @@ fi
 SAME_DIR=0
 case "$SRC" in "$INSTALL_DIR") SAME_DIR=1 ;; esac
 if [ "$SAME_DIR" -eq 0 ]; then
-  cp "$BIN" "$CANON" && chmod +x "$CANON" && echo "    installed binary"
+  install_bin "$BIN" && echo "    installed binary" || echo "    ERROR: could not replace binary (still busy?)" >&2
 fi
 MISSING=""
 for f in bridge-common.sh start-bridge.sh show-guide.sh start-rust-bridge.sh install-phone.sh upgrade-phone.sh; do
@@ -153,7 +169,7 @@ done
 
 rollback() {
   echo "ROLLBACK: restoring the previous binary and restarting it..."
-  if [ -n "$BAK" ] && [ -f "$BAK" ]; then cp "$BAK" "$CANON"; fi
+  if [ -n "$BAK" ] && [ -f "$BAK" ]; then install_bin "$BAK" || true; fi
   if [ -f "$V2/bridge.pid" ]; then kill "$(cat "$V2/bridge.pid")" 2>/dev/null || true; fi
   if [ -f "$V2/tunnel.pid" ]; then kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || true; fi
   sleep 2
@@ -174,18 +190,17 @@ sleep 1
 rm -f "$TESTCFG"
 echo "    test health: $TESTHEALTH"
 if ! printf '%s' "$TESTHEALTH" | grep -q "\"version\":\"$EXPECTED\""; then
-  if [ -n "$BAK" ]; then cp "$BAK" "$CANON" || true; fi
+  if [ -n "$BAK" ]; then install_bin "$BAK" || true; fi
   fail "self-test failed (expected version $EXPECTED) — previous install restored/kept"
 fi
 
 # ------------------------------------------------------------------- start
 step "Starting bridge + tunnel"
-if [ -f "$V2/bridge.pid" ]; then kill "$(cat "$V2/bridge.pid")" 2>/dev/null || true; fi
-if [ -f "$V2/tunnel.pid" ]; then kill "$(cat "$V2/tunnel.pid")" 2>/dev/null || true; fi
-sleep 2
+stop_running_bridge
+sleep 1
 if curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; then
   echo "    old bridge still responding — stopping it by name"
-  command -v pkill >/dev/null 2>&1 && pkill -f 'arena-bridge-rust' || true
+  command -v pkill >/dev/null 2>&1 && pkill -f 'target/release/arena-bridge-rust' || true
   sleep 2
 fi
 bash "$INSTALL_DIR/start-bridge.sh"
