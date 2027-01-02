@@ -1,5 +1,7 @@
 # Arena Bridge (Rust)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sanhlaaung006-prog-arena-bridge-rust-89ff7f65/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sanhlaaung006-prog-arena-bridge-rust-89ff7f65)
+
 [![CI](https://github.com/sanhlaaung006-prog/arena-bridge-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/sanhlaaung006-prog/arena-bridge-rust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/sanhlaaung006-prog/arena-bridge-rust)](https://github.com/sanhlaaung006-prog/arena-bridge-rust/releases)
